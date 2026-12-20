@@ -71,6 +71,7 @@ jobs:
             --enable CONFIG_VXLAN \
             --enable CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
             --enable CONFIG_NETFILTER_XT_MATCH_MULTIPORT \
+            --disable CONFIG_MTK_SCHED_TRACERS \
             --disable CONFIG_LOCALVERSION_AUTO \
             --set-str CONFIG_LOCALVERSION "-perf-g245c86442170" \
             --disable CONFIG_LTO_CLANG \
@@ -83,6 +84,8 @@ jobs:
           for cfg in CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_MULTIPORT; do
             grep -q "^${cfg}=y$" out/.config || { echo "FAILED TO ENABLE: ${cfg}"; exit 1; }
           done
+          grep -q "^# CONFIG_MTK_SCHED_TRACERS is not set$" out/.config || { echo "MTK_SCHED_TRACERS still enabled!"; exit 1; }
+
 
       - name: Compile Kernel (Image.gz)
         working-directory: kernel
