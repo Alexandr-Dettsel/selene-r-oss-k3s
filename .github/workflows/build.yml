@@ -26,12 +26,15 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Patch BTF panic and missing .i firmware stubs
+      - name: Patch BTF panic, mtk_events BPF guard, and .i stubs
         working-directory: kernel
         run: |
           python3 - << 'PY'
-          path = "kernel/bpf/syscall.c"
-          with open(path) as f:
+          import re
+
+          # 1. Disable broken BTF backport
+          p1 = "kernel/bpf/syscall.c"
+          with open(p1) as f:
               txt = f.read()
           if "return btf_new_fd(attr);" in txt:
               txt = txt.replace("return btf_new_fd(attr);", "return -EINVAL;")
@@ -39,8 +42,38 @@ jobs:
               txt = txt.replace("err = bpf_btf_load(&attr);", "err = -EINVAL;")
           else:
               raise SystemExit("BTF call not found in kernel/bpf/syscall.c")
-          with open(path, "w") as f:
+          with open(p1, "w") as f:
               f.write(txt)
+          print("Patched BTF in", p1)
+
+          # 2. Skip bpf_probe.h only for mtk_events.h while keeping MTK_SCHED_TRACERS=y and BPF_EVENTS=y
+          p2 = "include/trace/events/mtk_events.h"
+          with open(p2) as f:
+              txt = f.read()
+          replacement = (
+              "#ifdef CREATE_TRACE_POINTS\n"
+              "#ifdef CONFIG_BPF_EVENTS\n"
+              "#undef CONFIG_BPF_EVENTS\n"
+              "#define __MTK_RESTORE_BPF_EVENTS\n"
+              "#endif\n"
+              "#include <trace/define_trace.h>\n"
+              "#ifdef __MTK_RESTORE_BPF_EVENTS\n"
+              "#define CONFIG_BPF_EVENTS 1\n"
+              "#undef __MTK_RESTORE_BPF_EVENTS\n"
+              "#endif\n"
+              "#endif"
+          )
+          new_txt, n = re.subn(
+              r'^[ \t]*#[ \t]*include[ \t]*<trace/define_trace\.h>.*$',
+              replacement,
+              txt,
+              flags=re.M,
+          )
+          if n != 1:
+              raise SystemExit(f"Expected 1 define_trace.h include in {p2}, found {n}")
+          with open(p2, "w") as f:
+              f.write(new_txt)
+          print("Patched mtk_events.h BPF guard")
           PY
 
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
@@ -71,7 +104,7 @@ jobs:
             --enable CONFIG_VXLAN \
             --enable CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
             --enable CONFIG_NETFILTER_XT_MATCH_MULTIPORT \
-            --disable CONFIG_MTK_SCHED_TRACERS \
+            --enable CONFIG_MTK_SCHED_TRACERS \
             --disable CONFIG_LOCALVERSION_AUTO \
             --set-str CONFIG_LOCALVERSION "-perf-g245c86442170" \
             --disable CONFIG_LTO_CLANG \
@@ -79,13 +112,10 @@ jobs:
             --disable CONFIG_TRIM_UNUSED_KSYMS
 
           make O=out CC=clang olddefconfig
-          head -n 5 Makefile
 
-          for cfg in CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_MULTIPORT; do
+          for cfg in CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_MULTIPORT CONFIG_MTK_SCHED_TRACERS; do
             grep -q "^${cfg}=y$" out/.config || { echo "FAILED TO ENABLE: ${cfg}"; exit 1; }
           done
-          grep -q "^# CONFIG_MTK_SCHED_TRACERS is not set$" out/.config || { echo "MTK_SCHED_TRACERS still enabled!"; exit 1; }
-
 
       - name: Compile Kernel (Image.gz)
         working-directory: kernel
