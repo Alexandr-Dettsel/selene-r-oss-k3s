@@ -26,11 +26,11 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Patch BTF panic, mtk_events BPF guard, and .i stubs
+      - name: Patch BTF panic, mtk_events BPF guard, uname spoof, and .i stubs
         working-directory: kernel
         run: |
           python3 - << 'PY'
-          import re
+          import glob, re
 
           # 1. Disable broken BTF backport
           p1 = "kernel/bpf/syscall.c"
@@ -74,6 +74,76 @@ jobs:
           with open(p2, "w") as f:
               f.write(new_txt)
           print("Patched mtk_events.h BPF guard")
+
+          # 3. Inspect and disable uname spoofing for bpfloader/netbpfload
+          def neutralize_bpf_ifs(src):
+              out = []
+              i = 0
+              count = 0
+              pat = re.compile(r'\bif\s*\(')
+              while True:
+                  m = pat.search(src, i)
+                  if not m:
+                      out.append(src[i:])
+                      break
+                  open_p = m.end() - 1
+                  depth = 0
+                  j = open_p
+                  while j < len(src):
+                      if src[j] == '(':
+                          depth += 1
+                      elif src[j] == ')':
+                          depth -= 1
+                          if depth == 0:
+                              break
+                      j += 1
+                  cond = src[open_p + 1 : j]
+                  if re.search(r'bpfload|netbpf', cond, re.I):
+                      out.append(src[i : open_p])
+                      out.append(f"(0 && ({cond}))")
+                      count += 1
+                      i = j + 1
+                  else:
+                      out.append(src[i : m.end()])
+                      i = m.end()
+              return "".join(out), count
+
+          spoof_patched = 0
+          for path in sorted(glob.glob("kernel/**/*.[ch]", recursive=True)):
+              with open(path, errors="ignore") as f:
+                  src = f.read()
+              if not re.search(r'bpfload|netbpf', src, re.I):
+                  continue
+              print(f"=== Found bpfload/netbpf reference in {path} ===")
+              for ln, line in enumerate(src.splitlines(), 1):
+                  if re.search(r'bpfload|netbpf|release|4\.19|5\.4|5\.10|5\.15', line, re.I):
+                      print(f"  {ln}: {line}")
+              new_src, c = neutralize_bpf_ifs(src)
+              if c == 0:
+                  new_src, c = re.subn(
+                      r'\breturn\b([^;]*(?:bpfload|netbpf)[^;]*);',
+                      r'return 0; /* disabled spoof: \1 */',
+                      src,
+                      flags=re.I | re.S,
+                  )
+              if c > 0:
+                  with open(path, "w") as f:
+                      f.write(new_src)
+                  spoof_patched += c
+                  print(f"Disabled {c} uname spoof condition(s) in {path}")
+
+          with open("kernel/sys.c") as f:
+              sys_lines = f.readlines()
+          for idx, l in enumerate(sys_lines):
+              if "SYSCALL_DEFINE1(newuname" in l or "override_release(" in l:
+                  print(f"=== kernel/sys.c around line {idx+1} ===")
+                  print("".join(sys_lines[max(0, idx-2):min(len(sys_lines), idx+35)]))
+
+          if spoof_patched == 0:
+              raise SystemExit(
+                  "STOPPING EARLY: No bpfload/netbpf uname spoof found in kernel/! "
+                  "Check kernel/sys.c output above before compiling."
+              )
           PY
 
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
@@ -109,7 +179,9 @@ jobs:
             --set-str CONFIG_LOCALVERSION "-perf-g245c86442170" \
             --disable CONFIG_LTO_CLANG \
             --disable CONFIG_THINLTO \
-            --disable CONFIG_TRIM_UNUSED_KSYMS
+            --disable CONFIG_TRIM_UNUSED_KSYMS \
+            --set-val CONFIG_CONSOLE_LOGLEVEL_DEFAULT 7 \
+            --set-val CONFIG_MESSAGE_LOGLEVEL_DEFAULT 7
 
           make O=out CC=clang olddefconfig
 
