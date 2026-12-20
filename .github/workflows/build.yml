@@ -69,17 +69,24 @@ jobs:
           export PATH="${{ github.workspace }}/clang/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
+          for t in arm-linux-gnu arm-linux-androideabi; do
+            ln -sf /usr/bin/arm-linux-gnueabi-ld "${{ github.workspace }}/clang/bin/${t}-ld"
+            ln -sf /usr/bin/arm-linux-gnueabi-ld.bfd "${{ github.workspace }}/clang/bin/${t}-ld.bfd"
+          done
           make -j$(nproc) O=out \
             CC=clang \
             LD=ld.lld \
+            LD_COMPAT=ld.lld \
             AR=llvm-ar \
             NM=llvm-nm \
             OBJCOPY=llvm-objcopy \
             OBJDUMP=llvm-objdump \
             STRIP=llvm-strip \
             CLANG_TRIPLE=aarch64-linux-gnu- \
+            CLANG_TRIPLE_ARM32=arm-linux-gnueabi- \
             CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
 
       - name: Package AnyKernel3 Zip (Image.gz only)
         run: |
