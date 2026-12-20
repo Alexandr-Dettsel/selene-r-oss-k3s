@@ -40,6 +40,76 @@ jobs:
           find drivers/input/touchscreen/ -name "focaltech_config.h" -exec \
             sed -i 's/#define FTS_AUTO_UPGRADE_EN[[:space:]]*1/#define FTS_AUTO_UPGRADE_EN 0/g' {} +
 
+      - name: Fix duplicate mtk_vcodec_mem.o
+        working-directory: kernel
+        run: |
+          python3 - << 'PY'
+          import glob, re
+
+          files = sorted(glob.glob("drivers/media/platform/**/Makefile", recursive=True))
+          vcu_mk = "drivers/media/platform/mtk-vcu/Makefile"
+
+          for path in files:
+              with open(path) as f:
+                  txt = f.read()
+              if "mtk_vcodec_mem.o" in txt:
+                  print(f"=== BEFORE: {path} ===")
+                  for i, line in enumerate(txt.splitlines(), 1):
+                      if "mtk_vcodec_mem" in line or "mtk-vcu" in line:
+                          print(f"  {i}: {line}")
+
+          removed = 0
+          for path in files:
+              if path == vcu_mk:
+                  continue
+              with open(path) as f:
+                  txt = f.read()
+              if "mtk_vcodec_mem.o" in txt:
+                  new_txt, n = re.subn(r'\S*mtk_vcodec_mem\.o', '', txt)
+                  with open(path, "w") as f:
+                      f.write(new_txt)
+                  removed += n
+                  print(f"Removed {n} duplicate(s) from {path}")
+
+          with open(vcu_mk) as f:
+              lines = f.readlines()
+
+          has_else = any(re.match(r'^\s*else\b', l) for l in lines)
+          in_objs = any(
+              (not l.lstrip().startswith('#'))
+              and (not re.match(r'^\s*obj-', l))
+              and "mtk_vcodec_mem.o" in l
+              for l in lines
+          )
+
+          new_lines = []
+          seen = False
+          for l in lines:
+              if not l.lstrip().startswith('#') and "mtk_vcodec_mem.o" in l:
+                  if has_else and in_objs:
+                      if re.match(r'^\s*obj-', l):
+                          l, n = re.subn(r'\S*mtk_vcodec_mem\.o', '', l)
+                          removed += n
+                  elif not has_else:
+                      matches = list(re.finditer(r'\S*mtk_vcodec_mem\.o', l))
+                      if seen:
+                          l, n = re.subn(r'\S*mtk_vcodec_mem\.o', '', l)
+                          removed += n
+                      else:
+                          seen = True
+                          if len(matches) > 1:
+                              first_end = matches[0].end()
+                              rest, n = re.subn(r'\S*mtk_vcodec_mem\.o', '', l[first_end:])
+                              l = l[:first_end] + rest
+                              removed += n
+              new_lines.append(l)
+
+          with open(vcu_mk, "w") as f:
+              f.writelines(new_lines)
+
+          print(f"Total duplicates removed: {removed}")
+          PY
+
       - name: Configure Kernel with k3s flags
         working-directory: kernel
         run: |
