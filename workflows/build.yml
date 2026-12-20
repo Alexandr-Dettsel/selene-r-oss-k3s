@@ -1,0 +1,88 @@
+name: Build Selene k3s Kernel
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison build-essential ccache curl flex git \
+            libssl-dev libelf-dev python3 zip unzip cpio \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi
+
+      - name: Download AOSP Clang 11 (r383902)
+        run: |
+          mkdir -p clang
+          curl -sL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz" | tar -xz -C clang
+
+      - name: Clone Xiaomi Selene Kernel Source
+        run: |
+          git clone --depth=1 -b selene-r-oss https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git kernel
+
+      - name: Configure Kernel with k3s flags
+        working-directory: kernel
+        run: |
+          export PATH="${{ github.workspace }}/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make O=out CC=clang selene_defconfig
+
+          chmod +x scripts/config
+          ./scripts/config --file out/.config \
+            --enable CONFIG_CGROUP_PIDS \
+            --enable CONFIG_CGROUP_DEVICE \
+            --enable CONFIG_BLK_CGROUP \
+            --enable CONFIG_BRIDGE_NETFILTER \
+            --enable CONFIG_VXLAN \
+            --enable CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
+            --enable CONFIG_NETFILTER_XT_MATCH_MULTIPORT \
+            --enable CONFIG_POSIX_MQUEUE \
+            --enable CONFIG_FHANDLE \
+            --enable CONFIG_AUTOFS4_FS
+
+          make O=out CC=clang olddefconfig
+
+      - name: Verify required flags stuck
+        working-directory: kernel
+        run: |
+          for cfg in CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_MULTIPORT; do
+            grep -q "^${cfg}=y$" out/.config || { echo "FAILED TO ENABLE: ${cfg}"; exit 1; }
+          done
+          grep -E "^CONFIG_(CGROUP_PIDS|CGROUP_DEVICE|BLK_CGROUP|BRIDGE_NETFILTER|VXLAN|NETFILTER_XT_MATCH_ADDRTYPE|NETFILTER_XT_MATCH_MULTIPORT|POSIX_MQUEUE|FHANDLE|AUTOFS4_FS)=" out/.config
+
+      - name: Compile Kernel
+        working-directory: kernel
+        run: |
+          export PATH="${{ github.workspace }}/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          make -j$(nproc) O=out \
+            CC=clang \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+
+      - name: Package AnyKernel3 Zip
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb ak3/ || cp kernel/out/arch/arm64/boot/Image.gz ak3/
+          sed -i 's/do.devicecheck=1/do.devicecheck=0/g' ak3/anykernel.sh
+          sed -i 's|block=/dev/block/platform/omap/omap_hsmmc.0/by-name/boot;|block=auto;|g' ak3/anykernel.sh
+          sed -i 's/is_slot_device=0;/is_slot_device=auto;/g' ak3/anykernel.sh
+          cd ak3 && zip -r9 ../selene-k3s-kernel.zip * -x .git README.md *placeholder
+
+      - name: Upload Kernel Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: selene-k3s-kernel
+          path: selene-k3s-kernel.zip
