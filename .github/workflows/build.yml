@@ -23,6 +23,23 @@ jobs:
         run: |
           git clone --depth=1 -b selene-r-oss https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git kernel
 
+      - name: Fix missing touchscreen .i files
+        working-directory: kernel
+        run: |
+          mkdir -p drivers/input/touchscreen/mediatek/FT8719P/include/firmware
+          echo "0x00" > drivers/input/touchscreen/mediatek/FT8719P/include/firmware/fw_sample.i
+          grep -rhoE '[a-zA-Z0-9_][a-zA-Z0-9_./-]*\.i' drivers/input/touchscreen/ | sort -u | while read -r f; do
+            for cfg in $(find drivers/input/touchscreen/ -name "focaltech_config.h"); do
+              dir=$(dirname "$cfg")
+              if grep -q "$f" "$cfg"; then
+                mkdir -p "$dir/$(dirname "$f")"
+                [ -f "$dir/$f" ] || echo "0x00" > "$dir/$f"
+              fi
+            done
+          done
+          find drivers/input/touchscreen/ -name "focaltech_config.h" -exec \
+            sed -i 's/#define FTS_AUTO_UPGRADE_EN[[:space:]]*1/#define FTS_AUTO_UPGRADE_EN 0/g' {} +
+
       - name: Configure Kernel with k3s flags
         working-directory: kernel
         run: |
