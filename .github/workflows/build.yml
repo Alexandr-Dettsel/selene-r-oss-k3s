@@ -1,4 +1,4 @@
-name: Build Selene k3s Kernel
+name: Build Selene MIUI14 k3s Kernel
 
 on:
   workflow_dispatch:
@@ -7,6 +7,9 @@ jobs:
   build:
     runs-on: ubuntu-22.04
     steps:
+      - name: Checkout repo (with stock.config)
+        uses: actions/checkout@v4
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -19,76 +22,69 @@ jobs:
           mkdir -p clang
           curl -sL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz" | tar -xz -C clang
 
-      - name: Clone Fresh Selene Kernel Source
+      - name: Clone Selene Kernel Source (Mali r25p0)
         run: |
           git clone --depth=1 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Disable broken BTF backport (fix bootloop panic)
+      - name: Patch BTF panic and missing .i firmware stubs
         working-directory: kernel
         run: |
           python3 - << 'PY'
           path = "kernel/bpf/syscall.c"
           with open(path) as f:
               txt = f.read()
-
           if "return btf_new_fd(attr);" in txt:
               txt = txt.replace("return btf_new_fd(attr);", "return -EINVAL;")
-              print("Patched: return btf_new_fd(attr) -> return -EINVAL")
           elif "err = bpf_btf_load(&attr);" in txt:
               txt = txt.replace("err = bpf_btf_load(&attr);", "err = -EINVAL;")
-              print("Patched: err = bpf_btf_load(&attr) -> err = -EINVAL")
           else:
-              print("Pattern not found! Showing BPF_BTF_LOAD context:")
-              for i, line in enumerate(txt.splitlines(), 1):
-                  if "btf" in line.lower():
-                      print(f"{i}: {line}")
-              raise SystemExit(1)
-
+              raise SystemExit("BTF call not found in kernel/bpf/syscall.c")
           with open(path, "w") as f:
               f.write(txt)
           PY
 
-      - name: Configure Kernel with k3s flags
+          for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
+            dir=$(dirname "$cfg")
+            for f in $(grep -oE '"[^"]+\.i"' "$cfg" | tr -d '"' || true); do
+              mkdir -p "$dir/$(dirname "$f")"
+              [ -f "$dir/$f" ] || echo "0x00" > "$dir/$f"
+            done
+            sed -i 's/#define FTS_AUTO_UPGRADE_EN[[:space:]]*1/#define FTS_AUTO_UPGRADE_EN 0/g' "$cfg"
+          done
+
+      - name: Configure from stock.config + 6 minimal k3s flags
         working-directory: kernel
         run: |
           export PATH="${{ github.workspace }}/clang/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
 
-          if [ -f arch/arm64/configs/selene_defconfig ]; then
-            DEFCONFIG=selene_defconfig
-          elif [ -f arch/arm64/configs/vendor/selene_defconfig ]; then
-            DEFCONFIG=vendor/selene_defconfig
-          else
-            ls arch/arm64/configs/
-            exit 1
-          fi
-
-          make O=out CC=clang $DEFCONFIG
+          test -f ../stock.config || { echo "stock.config not found in repo root!"; exit 1; }
+          mkdir -p out
+          cp ../stock.config out/.config
 
           chmod +x scripts/config
           ./scripts/config --file out/.config \
             --enable CONFIG_CGROUP_PIDS \
             --enable CONFIG_CGROUP_DEVICE \
-            --enable CONFIG_BLK_CGROUP \
             --enable CONFIG_BRIDGE_NETFILTER \
             --enable CONFIG_VXLAN \
             --enable CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
             --enable CONFIG_NETFILTER_XT_MATCH_MULTIPORT \
-            --enable CONFIG_POSIX_MQUEUE \
-            --enable CONFIG_FHANDLE \
-            --enable CONFIG_AUTOFS4_FS
+            --disable CONFIG_LOCALVERSION_AUTO \
+            --set-str CONFIG_LOCALVERSION "-perf-g245c86442170" \
+            --disable CONFIG_LTO_CLANG \
+            --disable CONFIG_THINLTO \
+            --disable CONFIG_TRIM_UNUSED_KSYMS
 
           make O=out CC=clang olddefconfig
+          head -n 5 Makefile
 
-      - name: Verify required flags stuck
-        working-directory: kernel
-        run: |
           for cfg in CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_MULTIPORT; do
             grep -q "^${cfg}=y$" out/.config || { echo "FAILED TO ENABLE: ${cfg}"; exit 1; }
           done
 
-      - name: Compile Kernel
+      - name: Compile Kernel (Image.gz)
         working-directory: kernel
         run: |
           export PATH="${{ github.workspace }}/clang/bin:$PATH"
@@ -111,7 +107,8 @@ jobs:
             CLANG_TRIPLE_ARM32=arm-linux-gnueabi- \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            Image.gz
 
       - name: Package AnyKernel3 Zip (Image.gz only)
         run: |
