@@ -23,6 +23,31 @@ jobs:
         run: |
           git clone --depth=1 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
+      - name: Disable broken BTF backport (fix bootloop panic)
+        working-directory: kernel
+        run: |
+          python3 - << 'PY'
+          path = "kernel/bpf/syscall.c"
+          with open(path) as f:
+              txt = f.read()
+
+          if "return btf_new_fd(attr);" in txt:
+              txt = txt.replace("return btf_new_fd(attr);", "return -EINVAL;")
+              print("Patched: return btf_new_fd(attr) -> return -EINVAL")
+          elif "err = bpf_btf_load(&attr);" in txt:
+              txt = txt.replace("err = bpf_btf_load(&attr);", "err = -EINVAL;")
+              print("Patched: err = bpf_btf_load(&attr) -> err = -EINVAL")
+          else:
+              print("Pattern not found! Showing BPF_BTF_LOAD context:")
+              for i, line in enumerate(txt.splitlines(), 1):
+                  if "btf" in line.lower():
+                      print(f"{i}: {line}")
+              raise SystemExit(1)
+
+          with open(path, "w") as f:
+              f.write(txt)
+          PY
+
       - name: Configure Kernel with k3s flags
         working-directory: kernel
         run: |
