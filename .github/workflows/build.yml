@@ -26,43 +26,69 @@ jobs:
         run: |
           git clone --depth=1 -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git kernel
 
-      - name: Verify clean 4.14 BPF and prepare source
+      - name: Patch sched_avg.c, TEEI paths, and focaltech stubs
         working-directory: kernel
         run: |
           test ! -f kernel/bpf/btf.c || { echo "Unexpected btf.c found!"; exit 1; }
-          echo "Verified: clean 4.14 BPF without BTF backport"
+
+          TEEI_INC='ccflags-y += -I$(srctree)/drivers/misc/mediatek/teei/300/tz_driver/include'
+          for f in $(grep -rl 'teei_client_main\.h' drivers/misc/mediatek --include='*.c' | grep -v '/teei/' || true); do
+            mk="$(dirname "$f")/Makefile"
+            if [ -f "$mk" ] && ! grep -qF "$TEEI_INC" "$mk"; then
+              printf '\n%s\n' "$TEEI_INC" >> "$mk"
+              echo "Patched $mk"
+            fi
+          done
 
           python3 - << 'PY'
-          import os, re
-          p2 = "include/trace/events/mtk_events.h"
-          if os.path.exists("include/trace/bpf_probe.h") and os.path.exists(p2):
-              with open(p2) as f:
-                  txt = f.read()
-              replacement = (
-                  "#ifdef CREATE_TRACE_POINTS\n"
-                  "#ifdef CONFIG_BPF_EVENTS\n"
-                  "#undef CONFIG_BPF_EVENTS\n"
-                  "#define __MTK_RESTORE_BPF_EVENTS\n"
-                  "#endif\n"
-                  "#include <trace/define_trace.h>\n"
-                  "#ifdef __MTK_RESTORE_BPF_EVENTS\n"
-                  "#define CONFIG_BPF_EVENTS 1\n"
-                  "#undef __MTK_RESTORE_BPF_EVENTS\n"
-                  "#endif\n"
-                  "#endif"
-              )
-              new_txt, n = re.subn(
-                  r'^[ \t]*#[ \t]*include[ \t]*<trace/define_trace\.h>.*$',
-                  replacement,
-                  txt,
-                  flags=re.M,
-              )
-              if n == 1:
-                  with open(p2, "w") as f:
-                      f.write(new_txt)
-                  print("Applied mtk_events.h BPF guard")
-          else:
-              print("No bpf_probe.h conflict in this tree — guard not needed")
+          import re
+          p = "drivers/misc/mediatek/sched/sched_avg.c"
+          raw = open(p).read()
+          lines = raw.splitlines()
+          for idx in range(205, len(lines)):
+              print(f"{idx+1}: {lines[idx]}")
+
+          clean = re.sub(r'/\*.*?\*/', lambda m: '\n' * m.group(0).count('\n'), raw, flags=re.S)
+          clean = re.sub(r'//.*', '', clean)
+          clines = clean.splitlines()
+
+          stack = []
+          for i, l in enumerate(clines):
+              m = re.match(r'^\s*#\s*(if|ifdef|ifndef|endif)\b', l)
+              if m:
+                  if m.group(1) == "endif":
+                      if stack: stack.pop()
+                  else:
+                      stack.append(i)
+
+          if stack:
+              start = stack[-1]
+              base_d = sum(l.count('{') - l.count('}') for l in clines[:start])
+              d, pos = base_d, len(lines)
+              if base_d > 0:
+                  for k in range(start + 1, len(clines)):
+                      nd = d + clines[k].count('{') - clines[k].count('}')
+                      if nd < base_d:
+                          pos = k
+                          break
+                      d = nd
+              else:
+                  seen = False
+                  for k in range(start + 1, len(clines)):
+                      prev = d
+                      d += clines[k].count('{') - clines[k].count('}')
+                      if d > 0: seen = True
+                      if seen and prev > 0 and d == 0:
+                          end = k + 1
+                          while end < len(clines) and (not clines[end].strip() or clines[end].lstrip().startswith("EXPORT_SYMBOL")):
+                              end += 1
+                          if not re.search(r'core_ctl|overutil', "\n".join(clines[end:end+15]), re.I):
+                              pos = end
+                              break
+                          seen = False
+              lines.insert(pos, "#endif")
+              open(p, "w").write("\n".join(lines) + "\n")
+              print(f"Patched {p}: inserted #endif at line {pos+1} (base_d={base_d})")
           PY
 
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
@@ -97,221 +123,17 @@ jobs:
             --set-str CONFIG_LOCALVERSION "-perf-g245c86442170" \
             --disable CONFIG_LTO_CLANG \
             --disable CONFIG_THINLTO \
-            --disable CONFIG_TRIM_UNUSED_KSYMS
+            --disable CONFIG_TRIM_UNUSED_KSYMS \
+            --set-val CONFIG_LITTLE_CPU_MASK 63 \
+            --set-val CONFIG_BIG_CPU_MASK 192 \
+            --set-str CONFIG_MICROTRUST_TEE_VERSION "300"
 
+          sed -i '/^CONFIG_CUSTOM_KERNEL_LCM=/{s/dsi_panel_k19a_36_03_0c_dsc_vdo//g; s/  */ /g; s/" /"/g; s/ "/"/g}' out/.config
           make O=out CC=clang olddefconfig
 
-          python3 - << 'PY'
-          import glob, os, re
-
-          with open("out/.config") as f:
-              cfg = f.read()
-
-          defconfigs = (
-              sorted(glob.glob("arch/arm64/configs/**/*selene*", recursive=True))
-              + sorted(glob.glob("arch/arm64/configs/**/*mt6768*", recursive=True))
-          )
-          repo_vals = {}
-          for dc in defconfigs:
-              try:
-                  with open(dc, errors="ignore") as f:
-                      for line in f:
-                          m = re.match(r'^(CONFIG_[A-Z0-9_]+)=(.+)$', line.strip())
-                          if m and m.group(1) not in repo_vals:
-                              repo_vals[m.group(1)] = m.group(2)
-              except IsADirectoryError:
-                  pass
-
-          with open("arch/arm64/Kconfig", errors="ignore") as f:
-              kconfig_text = f.read()
-
-          def kconfig_type(sym_no_prefix):
-              m = re.search(
-                  rf'config\s+{re.escape(sym_no_prefix)}\b(.*?)(?=\nconfig\s|\nmenu|\nendmenu|\Z)',
-                  kconfig_text,
-                  re.S,
-              )
-              if m and re.search(r'^\s+hex\b', m.group(1), re.M):
-                  return "hex"
-              return "int"
-
-          fallbacks = {
-              "CONFIG_LITTLE_CPU_MASK": ("0x3f", "63"),
-              "CONFIG_BIG_CPU_MASK": ("0xc0", "192"),
-              "CONFIG_PRIME_CPU_MASK": ("0x0", "0"),
-          }
-
-          lines = cfg.splitlines()
-          changed = False
-
-          # 1. Fill empty Kconfig symbols (LITTLE/BIG_CPU_MASK)
-          for i, line in enumerate(lines):
-              m = re.match(r'^(CONFIG_[A-Z0-9_]+)=$', line)
-              if not m:
-                  continue
-              sym = m.group(1)
-              if sym in repo_vals:
-                  val = repo_vals[sym]
-              elif sym in fallbacks:
-                  val = fallbacks[sym][0] if kconfig_type(sym[7:]) == "hex" else fallbacks[sym][1]
-              else:
-                  val = "0"
-              lines[i] = f"{sym}={val}"
-              print(f"Filled empty Kconfig symbol: {sym}={val}")
-              changed = True
-
-          # 2. Match CONFIG_MICROTRUST_TEE_VERSION and patch all Makefiles needing teei_client_main.h
-          teei_headers = sorted(glob.glob("drivers/misc/mediatek/teei/**/teei_client_main.h", recursive=True))
-          if not teei_headers:
-              teei_headers = sorted(glob.glob("**/teei_client_main.h", recursive=True))
-          if not teei_headers:
-              raise SystemExit("STOPPING EARLY: teei_client_main.h not found in kernel tree!")
-
-          repo_tee_ver = repo_vals.get("CONFIG_MICROTRUST_TEE_VERSION", "").strip('"')
-          chosen_hdr = None
-          for cand in ("400", repo_tee_ver):
-              if not cand:
-                  continue
-              for h in teei_headers:
-                  if f"/teei/{cand}/" in h:
-                      chosen_hdr = h
-                      break
-              if chosen_hdr:
-                  break
-          if not chosen_hdr:
-              chosen_hdr = teei_headers[0]
-
-          hdr_dir = os.path.dirname(chosen_hdr)
-          m_ver = re.search(r'drivers/misc/mediatek/teei/([^/]+)/', chosen_hdr)
-          chosen_ver = m_ver.group(1) if m_ver else repo_tee_ver
-          print(f"Selected TEEI header dir: {hdr_dir} (version={chosen_ver})")
-
-          if chosen_ver:
-              for i, line in enumerate(lines):
-                  if line.startswith("CONFIG_MICROTRUST_TEE_VERSION="):
-                      new_line = f'CONFIG_MICROTRUST_TEE_VERSION="{chosen_ver}"'
-                      if line != new_line:
-                          print(f"Updated {line} -> {new_line}")
-                          lines[i] = new_line
-                          changed = True
-
-          inc_line = f"ccflags-y += -I$(srctree)/{hdr_dir}"
-          for cpath in sorted(glob.glob("drivers/misc/mediatek/**/*.c", recursive=True)):
-              if "/teei/" in cpath:
-                  continue
-              with open(cpath, errors="ignore") as f:
-                  if "teei_client_main.h" not in f.read():
-                      continue
-              mk = os.path.join(os.path.dirname(cpath), "Makefile")
-              if os.path.exists(mk):
-                  with open(mk) as f:
-                      mk_txt = f.read()
-                  if inc_line not in mk_txt:
-                      with open(mk, "a") as f:
-                          f.write(f"\n{inc_line}\n")
-                      print(f"Patched {mk}: {inc_line}")
-
-          # 3. Filter imgsensor/lcm entries absent in this tree
-          avail_img = {
-              os.path.basename(p)
-              for p in glob.glob("drivers/misc/mediatek/imgsensor/src/**", recursive=True)
-              if os.path.isdir(p)
-          }
-          avail_lcm = {
-              os.path.basename(p)
-              for p in glob.glob("drivers/misc/mediatek/lcm/*")
-              if os.path.isdir(p)
-          }
-          for i, line in enumerate(lines):
-              if line.startswith("CONFIG_CUSTOM_KERNEL_IMGSENSOR="):
-                  cur = line.split("=", 1)[1].strip('"').split()
-                  missing = [s for s in cur if s not in avail_img]
-                  if missing:
-                      kept = [s for s in cur if s in avail_img]
-                      new_val = " ".join(kept) if kept else repo_vals.get("CONFIG_CUSTOM_KERNEL_IMGSENSOR", '""').strip('"')
-                      lines[i] = f'CONFIG_CUSTOM_KERNEL_IMGSENSOR="{new_val}"'
-                      print("Filtered missing imgsensors:", missing)
-                      changed = True
-              elif line.startswith("CONFIG_CUSTOM_KERNEL_LCM="):
-                  cur = line.split("=", 1)[1].strip('"').split()
-                  missing = [s for s in cur if s not in avail_lcm]
-                  if missing:
-                      kept = [s for s in cur if s in avail_lcm]
-                      new_val = " ".join(kept) if kept else repo_vals.get("CONFIG_CUSTOM_KERNEL_LCM", '""').strip('"')
-                      lines[i] = f'CONFIG_CUSTOM_KERNEL_LCM="{new_val}"'
-                      print("Filtered missing LCMs:", missing)
-                      changed = True
-
-          if changed:
-              with open("out/.config", "w") as f:
-                  f.write("\n".join(lines) + "\n")
-
-          # 4. Fix unterminated #ifdef in drivers/misc/mediatek/sched/sched_avg.c and scan remaining MTK .c files
-          def strip_comments_and_strings(src):
-              out = []
-              i, n = 0, len(src)
-              while i < n:
-                  c = src[i]
-                  if c == '/' and i + 1 < n and src[i + 1] == '/':
-                      while i < n and src[i] != '\n':
-                          out.append(' ')
-                          i += 1
-                  elif c == '/' and i + 1 < n and src[i + 1] == '*':
-                      out.append('  ')
-                      i += 2
-                      while i + 1 < n and not (src[i] == '*' and src[i + 1] == '/'):
-                          out.append('\n' if src[i] == '\n' else ' ')
-                          i += 1
-                      if i + 1 < n:
-                          out.append('  ')
-                          i += 2
-                  elif c in ('"', "'"):
-                      q = c
-                      out.append(' ')
-                      i += 1
-                      while i < n and src[i] != q:
-                          if src[i] == '\\' and i + 1 < n:
-                              out.append(' \n' if src[i + 1] == '\n' else '  ')
-                              i += 2
-                          else:
-                              out.append('\n' if src[i] == '\n' else ' ')
-                              i += 1
-                      if i < n:
-                          out.append(' ')
-                          i += 1
-                  else:
-                      out.append(c)
-                      i += 1
-              return "".join(out)
-
-          def unclosed_ifs(clean_lines):
-              stack = []
-              for idx, l in enumerate(clean_lines):
-                  m = re.match(r'^\s*#\s*(if|ifdef|ifndef|endif)\b', l)
-                  if not m:
-                      continue
-                  kw = m.group(1)
-                  if kw in ("if", "ifdef", "ifndef"):
-                      stack.append((idx, l.strip()))
-                  elif kw == "endif" and stack:
-                      stack.pop()
-              return stack
-
-          def fix_unclosed_file(path):
-              with open(path, errors="ignore") as f:
-                  raw = f.read()
-              raw_lines = raw.splitlines()
-              clean_lines = strip_comments_and_strings(raw).splitlines()
-              stack = unclosed_ifs(clean_lines)
-              if not stack:
-                  return
-              print(f"=== Found {len(stack)} unclosed #if in {path}: {stack} ===")
-              start_idx, directive = stack[-1]
-              lo = max(0, start_idx - 5)
-              hi = min(len(raw_lines), start_idx + 70)
-              for ln in range(lo, hi):
-                  print(
-
+          for cfg in CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_MULTIPORT; do
+            grep -q "^${cfg}=y$" out/.config || { echo "FAILED TO ENABLE: ${cfg}"; exit 1; }
+          done
 
       - name: Compile Kernel (Image.gz)
         working-directory: kernel
@@ -346,7 +168,6 @@ jobs:
           sed -i 's/do\.devicecheck=1/do.devicecheck=0/g' ak3/anykernel.sh
           sed -i 's|/dev/block/platform/omap/omap_hsmmc.0/by-name/boot|/dev/block/by-name/boot|g' ak3/anykernel.sh
           sed -i 's/\(is_slot_device\|IS_SLOT_DEVICE\)=0/\1=1/g' ak3/anykernel.sh
-          grep -iE "block=|slot_device=" ak3/anykernel.sh
           cd ak3 && zip -r9 ../selene-k3s-kernel.zip * -x .git README.md *placeholder
 
       - name: Upload Kernel Artifact
