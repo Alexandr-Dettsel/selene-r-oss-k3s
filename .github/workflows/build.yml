@@ -101,6 +101,71 @@ jobs:
 
           make O=out CC=clang olddefconfig
 
+          python3 - << 'PY'
+          import glob, re
+
+          with open("out/.config") as f:
+              cfg = f.read()
+
+          defconfigs = (
+              sorted(glob.glob("arch/arm64/configs/**/*selene*", recursive=True))
+              + sorted(glob.glob("arch/arm64/configs/**/*mt6768*", recursive=True))
+          )
+          repo_vals = {}
+          for dc in defconfigs:
+              try:
+                  with open(dc, errors="ignore") as f:
+                      for line in f:
+                          m = re.match(r'^(CONFIG_[A-Z0-9_]+)=(.+)$', line.strip())
+                          if m and m.group(1) not in repo_vals:
+                              repo_vals[m.group(1)] = m.group(2)
+              except IsADirectoryError:
+                  pass
+
+          with open("arch/arm64/Kconfig", errors="ignore") as f:
+              kconfig_text = f.read()
+
+          def kconfig_type(sym_no_prefix):
+              m = re.search(
+                  rf'config\s+{re.escape(sym_no_prefix)}\b(.*?)(?=\nconfig\s|\nmenu|\nendmenu|\Z)',
+                  kconfig_text,
+                  re.S,
+              )
+              if m and re.search(r'^\s+hex\b', m.group(1), re.M):
+                  return "hex"
+              return "int"
+
+          fallbacks = {
+              "CONFIG_LITTLE_CPU_MASK": ("0x3f", "63"),
+              "CONFIG_BIG_CPU_MASK": ("0xc0", "192"),
+              "CONFIG_PRIME_CPU_MASK": ("0x0", "0"),
+          }
+
+          lines = cfg.splitlines()
+          changed = False
+          for i, line in enumerate(lines):
+              m = re.match(r'^(CONFIG_[A-Z0-9_]+)=$', line)
+              if not m:
+                  continue
+              sym = m.group(1)
+              if sym in repo_vals:
+                  val = repo_vals[sym]
+              elif sym in fallbacks:
+                  val = fallbacks[sym][0] if kconfig_type(sym[7:]) == "hex" else fallbacks[sym][1]
+              else:
+                  val = "0"
+              lines[i] = f"{sym}={val}"
+              print(f"Filled empty Kconfig symbol: {sym}={val}")
+              changed = True
+
+          if changed:
+              with open("out/.config", "w") as f:
+                  f.write("\n".join(lines) + "\n")
+          PY
+
+          make O=out CC=clang olddefconfig
+          grep -E "^CONFIG_(LITTLE|BIG|PRIME)_CPU_MASK=" out/.config || true
+
           for cfg in CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_MULTIPORT; do
             grep -q "^${cfg}=y$" out/.config || { echo "FAILED TO ENABLE: ${cfg}"; exit 1; }
           done
