@@ -128,6 +128,24 @@ jobs:
               if n == 1:
                   open(p2, "w").write(new_txt)
                   print("Patched mtk_events.h BPF guard")
+
+          # 5. Restore stock DSI timings and PLL_CLOCK for dsi_panel_k19a_43_02_0b_dsc_vdo
+          lp = "drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c"
+          ls = open(lp).read()
+          repls = [
+              ("dfps_params[1].vertical_frontporch = 46;", "dfps_params[1].vertical_frontporch = 54;"),
+              ("params->dsi.vertical_frontporch = 46;", "params->dsi.vertical_frontporch = 54;"),
+              ("params->dsi.horizontal_sync_active = 16;", "params->dsi.horizontal_sync_active = 22;"),
+              ("params->dsi.horizontal_backporch = 16;", "params->dsi.horizontal_backporch = 22;"),
+              ("params->dsi.horizontal_frontporch = 148;", "params->dsi.horizontal_frontporch = 165;"),
+              ("params->dsi.PLL_CLOCK = 360;", "params->dsi.PLL_CLOCK = 380;"),
+          ]
+          for old_l, new_l in repls:
+              assert old_l in ls, f"Missing in {lp}: {old_l}"
+              ls = ls.replace(old_l, new_l, 1)
+          open(lp, "w").write(ls)
+          print(f"Restored stock DSI timings & PLL_CLOCK=380 in {lp}")
+
           PY
 
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
