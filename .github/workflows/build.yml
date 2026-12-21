@@ -50,6 +50,20 @@ jobs:
               open(p, "w").write(txt.replace(target, f"{target}\n#endif", 1))
               print("Fixed #endif in", p)
 
+          sp = "drivers/spi/spi-mt65xx.c"
+          stxt = open(sp).read()
+          stxt_new, sn = re.subn(
+              r'^([ \t]*)((?:(?:ret|err)\s*=\s*|return\s+)devm_spi_register_(?:master|controller)\s*\([^,]+,\s*(\w+)\s*\);)',
+              r'\g<1>{\n\g<1>\tint __pad_n = of_property_count_u32_elems(\g<3>->dev.parent->of_node, "mediatek,pad-select");\n\g<1>\tif (__pad_n > 0 && \g<3>->num_chipselect < (u16)__pad_n)\n\g<1>\t\t\g<3>->num_chipselect = (u16)__pad_n;\n\g<1>}\n\g<1>\g<2>',
+              stxt,
+              count=1,
+              flags=re.M,
+          )
+          if sn != 1:
+              raise SystemExit(f"Failed to patch {sp}: devm_spi_register_* not found")
+          open(sp, "w").write(stxt_new)
+          print("Patched num_chipselect from mediatek,pad-select in", sp)
+
           clang = os.path.join(os.environ["GITHUB_WORKSPACE"], "clang/bin/clang")
           mk_files = [
               f for f in glob.glob("drivers/misc/mediatek/**/*", recursive=True)
