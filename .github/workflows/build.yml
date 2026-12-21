@@ -73,7 +73,7 @@ jobs:
             done
             sed -i 's/#define FTS_AUTO_UPGRADE_EN[[:space:]]*1/#define FTS_AUTO_UPGRADE_EN 0/g' "$cfg"
           done
-
+          
       - name: Configure from stock.config + 6 minimal k3s flags
         working-directory: kernel
         run: |
@@ -102,7 +102,7 @@ jobs:
           make O=out CC=clang olddefconfig
 
           python3 - << 'PY'
-          import glob, re
+          import glob, os, re
 
           with open("out/.config") as f:
               cfg = f.read()
@@ -143,6 +143,8 @@ jobs:
 
           lines = cfg.splitlines()
           changed = False
+
+          # 1. Fill empty Kconfig symbols (e.g. LITTLE/BIG_CPU_MASK)
           for i, line in enumerate(lines):
               m = re.match(r'^(CONFIG_[A-Z0-9_]+)=$', line)
               if not m:
@@ -158,17 +160,96 @@ jobs:
               print(f"Filled empty Kconfig symbol: {sym}={val}")
               changed = True
 
+          # 2. Match CONFIG_MICROTRUST_TEE_VERSION and fix teei_client_main.h include path
+          teei_headers = sorted(glob.glob("drivers/misc/mediatek/teei/**/teei_client_main.h", recursive=True))
+          if not teei_headers:
+              teei_headers = sorted(glob.glob("**/teei_client_main.h", recursive=True))
+          print("Found teei_client_main.h:", teei_headers)
+          if not teei_headers:
+              print("drivers/misc/mediatek/teei contents:", glob.glob("drivers/misc/mediatek/teei/*"))
+              raise SystemExit("STOPPING EARLY: teei_client_main.h not found in kernel tree!")
+
+          repo_tee_ver = repo_vals.get("CONFIG_MICROTRUST_TEE_VERSION", "").strip('"')
+          chosen_hdr = None
+          for cand in ("400", repo_tee_ver):
+              if not cand:
+                  continue
+              for h in teei_headers:
+                  if f"/teei/{cand}/" in h:
+                      chosen_hdr = h
+                      break
+              if chosen_hdr:
+                  break
+          if not chosen_hdr:
+              chosen_hdr = teei_headers[0]
+
+          hdr_dir = os.path.dirname(chosen_hdr)
+          m_ver = re.search(r'drivers/misc/mediatek/teei/([^/]+)/', chosen_hdr)
+          chosen_ver = m_ver.group(1) if m_ver else repo_tee_ver
+          print(f"Selected TEEI header dir: {hdr_dir} (version={chosen_ver})")
+
+          if chosen_ver:
+              for i, line in enumerate(lines):
+                  if line.startswith("CONFIG_MICROTRUST_TEE_VERSION="):
+                      new_line = f'CONFIG_MICROTRUST_TEE_VERSION="{chosen_ver}"'
+                      if line != new_line:
+                          print(f"Updated {line} -> {new_line}")
+                          lines[i] = new_line
+                          changed = True
+
+          spm_mk = "drivers/misc/mediatek/base/power/spm/common/Makefile"
+          if os.path.exists(spm_mk):
+              with open(spm_mk) as f:
+                  mk_txt = f.read()
+              inc_line = f"ccflags-y += -I$(srctree)/{hdr_dir}"
+              if inc_line not in mk_txt:
+                  with open(spm_mk, "a") as f:
+                      f.write(f"\n{inc_line}\n")
+                  print(f"Patched {spm_mk}: {inc_line}")
+
+          # 3. Filter imgsensor/lcm entries absent in this tree so make won't fail later
+          avail_img = {
+              os.path.basename(p)
+              for p in glob.glob("drivers/misc/mediatek/imgsensor/src/**", recursive=True)
+              if os.path.isdir(p)
+          }
+          avail_lcm = {
+              os.path.basename(p)
+              for p in glob.glob("drivers/misc/mediatek/lcm/*")
+              if os.path.isdir(p)
+          }
+          for i, line in enumerate(lines):
+              if line.startswith("CONFIG_CUSTOM_KERNEL_IMGSENSOR="):
+                  cur = line.split("=", 1)[1].strip('"').split()
+                  missing = [s for s in cur if s not in avail_img]
+                  if missing:
+                      kept = [s for s in cur if s in avail_img]
+                      new_val = " ".join(kept) if kept else repo_vals.get("CONFIG_CUSTOM_KERNEL_IMGSENSOR", '""').strip('"')
+                      lines[i] = f'CONFIG_CUSTOM_KERNEL_IMGSENSOR="{new_val}"'
+                      print("Filtered missing imgsensors:", missing)
+                      changed = True
+              elif line.startswith("CONFIG_CUSTOM_KERNEL_LCM="):
+                  cur = line.split("=", 1)[1].strip('"').split()
+                  missing = [s for s in cur if s not in avail_lcm]
+                  if missing:
+                      kept = [s for s in cur if s in avail_lcm]
+                      new_val = " ".join(kept) if kept else repo_vals.get("CONFIG_CUSTOM_KERNEL_LCM", '""').strip('"')
+                      lines[i] = f'CONFIG_CUSTOM_KERNEL_LCM="{new_val}"'
+                      print("Filtered missing LCMs:", missing)
+                      changed = True
+
           if changed:
               with open("out/.config", "w") as f:
                   f.write("\n".join(lines) + "\n")
           PY
 
           make O=out CC=clang olddefconfig
-          grep -E "^CONFIG_(LITTLE|BIG|PRIME)_CPU_MASK=" out/.config || true
+          grep -E "^CONFIG_(LITTLE|BIG|PRIME)_CPU_MASK=|^CONFIG_MICROTRUST_TEE_VERSION=" out/.config || true
 
           for cfg in CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_MULTIPORT; do
             grep -q "^${cfg}=y$" out/.config || { echo "FAILED TO ENABLE: ${cfg}"; exit 1; }
           done
+
 
       - name: Compile Kernel (Image.gz)
         working-directory: kernel
