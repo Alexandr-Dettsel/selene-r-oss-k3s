@@ -67,10 +67,11 @@ jobs:
           \treturn err;"""
           s, n3 = re.subn(
               r'(default:\s*\n\s*err\s*=\s*-EINVAL;\s*\n\s*break;\s*\n\s*\}\s*\n)\s*return\s+err;',
-              r'\1' + dbg,
+              lambda m: m.group(1) + dbg,
               s,
               count=1,
           )
+
           assert n3 == 1, "Failed to inject BPF_DBG in syscall.c"
           open(p, "w").write(s)
           print(f"Patched BTF + BPF_DBG in {p}")
