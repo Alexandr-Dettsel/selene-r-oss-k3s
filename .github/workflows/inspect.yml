@@ -1,4 +1,4 @@
-name: Inspect Selene Video
+name: Inspect Selene PQ/ESD
 
 on:
   workflow_dispatch:
@@ -7,8 +7,9 @@ jobs:
   inspect:
     runs-on: ubuntu-22.04
     steps:
-      - name: Check video/mt6768 commits & key diffs in k23
+      - name: Show commits 8269d88 and 81da88c in lineage-23.0
         run: |
           git clone --depth=200 --filter=blob:none --no-checkout -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git k23
-          echo "=== k23 commits touching video/mt6768 or leds ==="
-          git -C k23 log --oneline -n 40 -- drivers/misc/mediatek/video/mt6768 drivers/misc/mediatek/leds || true
+          git -C k23 show 8269d88 || true
+          echo "=== 81da88c stat ==="
+          git -C k23 show --stat 81da88c || true
