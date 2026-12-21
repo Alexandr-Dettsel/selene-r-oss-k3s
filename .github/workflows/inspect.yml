@@ -7,26 +7,30 @@ jobs:
   inspect:
     runs-on: ubuntu-22.04
     steps:
-      - name: Inspect k23 commits, ged, leds_drv, video
+      - name: Inspect I2C_LCD_BIAS, 43_02_0b panel, and lm3697
         run: |
-          echo "=== xiaomi-selene branches ==="
-          git ls-remote --heads https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git
-
-          git clone --depth=80 --filter=blob:none --no-checkout -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git k23
+          git clone --depth=1 --filter=blob:none --no-checkout -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git k23
           git clone --depth=1 --filter=blob:none --no-checkout -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git t13
 
-          echo "=== k23 top 40 commits ==="
-          git -C k23 log --oneline -n 40
+          git -C k23 checkout HEAD -- \
+            drivers/misc/mediatek/lcm/dsi_panel_k19a_36_02_0a_dsc_vdo \
+            drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo \
+            drivers/misc/mediatek/lcm/dsi_panel_k19a_36_03_0c_dsc_vdo \
+            drivers/misc/mediatek/lcm/lcm_i2c.c \
+            drivers/misc/mediatek/leds/mt6768/ti-lmu-backlight-core.c \
+            drivers/misc/mediatek/leds/mt6768/ti-lmu-backlight-data.c
+          git -C t13 checkout HEAD -- drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
 
-          echo "=== commit 7ec5949 (ged pissarro) stat + headers ==="
-          git -C k23 show --stat 7ec5949
-          git -C k23 show 7ec5949 -- '*.h' | head -n 120
+          echo "=== I2C_LCD_BIAS in k23 ==="
+          grep -rn "I2C_LCD_BIAS" k23/drivers/misc/mediatek/lcm/ || true
 
-          git -C k23 checkout HEAD -- drivers/misc/mediatek/leds/mtk_leds_drv.c drivers/misc/mediatek/leds/leds-mtk-disp.c drivers/misc/mediatek/video/mt6768
-          git -C t13 checkout HEAD -- drivers/misc/mediatek/leds/mtk_leds_drv.c drivers/misc/mediatek/leds/leds-mtk-disp.c drivers/misc/mediatek/video/mt6768
+          echo "=== FULL DIFF 43_02_0b.c (t13 -> k23) ==="
+          diff -u t13/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c \
+                  k23/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c || true
 
-          echo "=== DIFF mtk_leds_drv.c (t13 -> k23) ==="
-          diff -u t13/drivers/misc/mediatek/leds/mtk_leds_drv.c k23/drivers/misc/mediatek/leds/mtk_leds_drv.c | head -n 80 || true
+          echo "=== 43_02_0b power & i2c functions in k23 ==="
+          grep -n -A 25 -E "lcm_init_power|lcm_resume_power|lcm_suspend_power|lcm_i2c_probe|lcm_i2c_init|lcm_setbacklight" \
+            k23/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c || true
 
-          echo "=== DIFF video/mt6768 (files list) ==="
-          diff -rq t13/drivers/misc/mediatek/video/mt6768 k23/drivers/misc/mediatek/video/mt6768 | head -n 60 || true
+          echo "=== lm3697 init regs ==="
+          grep -n -C 8 "0x1A\|0x1a\|lm3697_set_brightness" k23/drivers/misc/mediatek/leds/mt6768/ti-lmu-backlight-*.c || true
