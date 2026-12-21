@@ -1,4 +1,4 @@
-name: Build Selene MIUI14 k3s Kernel (Tiramisu)
+name: Build Selene MIUI14 k3s Kernel (4.14.356)
 
 on:
   workflow_dispatch:
@@ -22,89 +22,100 @@ jobs:
           mkdir -p clang
           curl -sL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz" | tar -xz -C clang
 
-      - name: Clone Android 13 (tiramisu) Selene Kernel Source
+      - name: Clone xiaomi-selene (lineage-23.0)
         run: |
-          git clone --depth=1 -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git kernel
+          git clone --depth=1 -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Patch sched_avg.c, TEEI paths, Clang11 flags, and focaltech stubs
+      - name: Patch BPF/BTF, disable uname spoof, add BPF_DBG
         working-directory: kernel
         run: |
-          test ! -f kernel/bpf/btf.c || { echo "Unexpected btf.c found!"; exit 1; }
-
-          TEEI_INC='ccflags-y += -I$(srctree)/drivers/misc/mediatek/teei/300/tz_driver/include'
-          for f in $(grep -rl 'teei_client_main\.h' drivers/misc/mediatek --include='*.c' | grep -v '/teei/' || true); do
-            mk="$(dirname "$f")/Makefile"
-            if [ -f "$mk" ] && ! grep -qF "$TEEI_INC" "$mk"; then
-              printf '\n%s\n' "$TEEI_INC" >> "$mk"
-              echo "Patched $mk"
-            fi
-          done
-
           python3 - << 'PY'
-          import glob, os, re, subprocess
+          import os, re
 
-          p = "drivers/misc/mediatek/sched/sched_avg.c"
-          txt = open(p).read()
-          target = "#define MAX_UTIL_TRACKER_PERIODIC_MS 32"
-          if target in txt and f"{target}\n#endif" not in txt:
-              open(p, "w").write(txt.replace(target, f"{target}\n#endif", 1))
-              print("Fixed #endif in", p)
+          # 1. Disable uname spoof in kernel/sys.c
+          p = "kernel/sys.c"
+          s = open(p).read()
+          s, n = re.subn(r'strcpy\s*\(\s*tmp\.release\s*,\s*"5\.4\.186"\s*\)\s*;', '/* spoof disabled */', s)
+          assert n >= 1, "uname spoof not found in kernel/sys.c"
+          open(p, "w").write(s)
+          print(f"Disabled uname spoof in {p} ({n})")
 
-          sp = "drivers/spi/spi-mt65xx.c"
-          stxt = open(sp).read()
-          stxt, sn1 = re.subn(
-              r'^([ \t]*)((?:(?:ret|err)\s*=\s*|return\s+)devm_spi_register_(?:master|controller)\s*\([^,]+,\s*(\w+)\s*\);)',
-              r'\g<1>{\n\g<1>\tint __pad_n = of_property_count_u32_elems(\g<3>->dev.parent->of_node, "mediatek,pad-select");\n\g<1>\tif (__pad_n > 0)\n\g<1>\t\t\g<3>->num_chipselect = (u16)__pad_n;\n\g<1>}\n\g<1>\g<2>',
-              stxt,
+          # 2. Disable BTF load/lookup + add kernel-side BPF_DBG in kernel/bpf/syscall.c
+          p = "kernel/bpf/syscall.c"
+          s = open(p).read()
+          s, n1 = re.subn(r'\breturn\s+btf_new_fd\s*\(\s*attr\s*\)\s*;', 'return -EINVAL;', s, count=1)
+          s, n2 = re.subn(r'\breturn\s+btf_get_fd_by_id\s*\(\s*attr->btf_id\s*\)\s*;', 'return -EINVAL;', s, count=1)
+          assert n1 == 1 and n2 == 1, f"BTF patch failed: n1={n1} n2={n2}"
+
+          dbg = """
+          \tif (err < 0 && (!strncmp(current->comm, "netbpfload", 10) ||
+          \t\t\t!strncmp(current->comm, "bpfloader", 9))) {
+          \t\tif (cmd == BPF_MAP_CREATE)
+          \t\t\tpr_err("BPF_DBG: %s MAP_CREATE err=%d type=%u k=%u v=%u max=%u fl=0x%x btf=%u name=%.15s\\n",
+          \t\t\t       current->comm, err, attr.map_type, attr.key_size,
+          \t\t\t       attr.value_size, attr.max_entries, attr.map_flags,
+          \t\t\t       attr.btf_fd, attr.map_name);
+          \t\telse if (cmd == BPF_PROG_LOAD)
+          \t\t\tpr_err("BPF_DBG: %s PROG_LOAD err=%d type=%u insns=%u fl=0x%x\\n",
+          \t\t\t       current->comm, err, attr.prog_type, attr.insn_cnt,
+          \t\t\t       attr.prog_flags);
+          \t\telse
+          \t\t\tpr_err("BPF_DBG: %s cmd=%d size=%u err=%d\\n",
+          \t\t\t       current->comm, cmd, size, err);
+          \t}
+
+          \treturn err;"""
+          s, n3 = re.subn(
+              r'(default:\s*\n\s*err\s*=\s*-EINVAL;\s*\n\s*break;\s*\n\s*\}\s*\n)\s*return\s+err;',
+              r'\1' + dbg,
+              s,
               count=1,
-              flags=re.M,
           )
-          if sn1 != 1:
-              raise SystemExit(f"Failed to patch {sp}: devm_spi_register_* not found")
+          assert n3 == 1, "Failed to inject BPF_DBG in syscall.c"
+          open(p, "w").write(s)
+          print(f"Patched BTF + BPF_DBG in {p}")
 
-          stxt, sn2 = re.subn(
-              r'(cs_gpios not specified and num_chipselect > 1\\n"\s*\);\s*\n)'
-              r'(?:[ \t]*(?:ret|err)\s*=\s*-EINVAL;\s*\n)?'
-              r'[ \t]*(?:goto\s+\w+|return\s+-EINVAL);\s*\n',
-              r'\1',
-              stxt,
-              count=1,
+          # 3. Guard bpf_verifier_vlog + dump verifier lines for netbpfload
+          p = "kernel/bpf/verifier.c"
+          s = open(p).read()
+          old = "n = min(log->len_total - log->len_used - 1, n);"
+          rep = (
+              'if (!strncmp(current->comm, "netbpfload", 10))\n'
+              '\t\tpr_err("BPF_VLOG: %s", log->kbuf);\n'
+              '\tif (!log->ubuf || log->len_total <= log->len_used + 1)\n'
+              '\t\treturn;\n'
+              '\t' + old
           )
-          if sn2 != 1:
-              raise SystemExit(f"Failed to patch {sp}: cs_gpios fatal goto not found")
+          assert old in s, "bpf_verifier_vlog target not found"
+          open(p, "w").write(s.replace(old, rep, 1))
+          print(f"Patched bpf_verifier_vlog in {p}")
 
-          open(sp, "w").write(stxt)
-          print("Patched spi-mt65xx.c: pad-select num_chipselect + non-fatal cs_gpios")
-          for line in stxt.splitlines():
-              if "cs_gpios" in line or "pad_num" in line or "devm_spi_register_" in line:
-                  print("  ", line)
-
-          clang = os.path.join(os.environ["GITHUB_WORKSPACE"], "clang/bin/clang")
-          mk_files = [
-              f for f in glob.glob("drivers/misc/mediatek/**/*", recursive=True)
-              if os.path.basename(f) in ("Makefile", "Kbuild")
-          ]
-          flag_re = re.compile(r'-W(?:no-)?[a-zA-Z0-9_=-]+')
-          flags = set()
-          for f in mk_files:
-              flags.update(flag_re.findall(open(f, errors="ignore").read()))
-
-          bad = [
-              fl for fl in sorted(flags, key=len, reverse=True)
-              if subprocess.run(
-                  [clang, "-Werror=unknown-warning-option", fl, "-fsyntax-only", "-x", "c", "/dev/null"],
-                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-              ).returncode != 0
-          ]
-          print("Removing unsupported Clang 11 flags:", bad)
-          for f in mk_files:
-              s = open(f, errors="ignore").read()
-              ns = s
-              for fl in bad:
-                  ns = re.sub(r'(?<!\S)' + re.escape(fl) + r'(?!\S)', '', ns)
-              if ns != s:
-                  open(f, "w").write(ns)
-                  print("Cleaned", f)
+          # 4. mtk_events.h BPF guard
+          p2 = "include/trace/events/mtk_events.h"
+          if os.path.exists("include/trace/bpf_probe.h") and os.path.exists(p2):
+              txt = open(p2).read()
+              replacement = (
+                  "#ifdef CREATE_TRACE_POINTS\n"
+                  "#ifdef CONFIG_BPF_EVENTS\n"
+                  "#undef CONFIG_BPF_EVENTS\n"
+                  "#define __MTK_RESTORE_BPF_EVENTS\n"
+                  "#endif\n"
+                  "#include <trace/define_trace.h>\n"
+                  "#ifdef __MTK_RESTORE_BPF_EVENTS\n"
+                  "#define CONFIG_BPF_EVENTS 1\n"
+                  "#undef __MTK_RESTORE_BPF_EVENTS\n"
+                  "#endif\n"
+                  "#endif"
+              )
+              new_txt, n = re.subn(
+                  r'^[ \t]*#[ \t]*include[ \t]*<trace/define_trace\.h>.*$',
+                  replacement,
+                  txt,
+                  flags=re.M,
+              )
+              if n == 1:
+                  open(p2, "w").write(new_txt)
+                  print("Patched mtk_events.h BPF guard")
           PY
 
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
@@ -115,7 +126,6 @@ jobs:
             done
             sed -i 's/#define FTS_AUTO_UPGRADE_EN[[:space:]]*1/#define FTS_AUTO_UPGRADE_EN 0/g' "$cfg"
           done
-
 
       - name: Configure from stock.config + 6 minimal k3s flags
         working-directory: kernel
@@ -140,12 +150,8 @@ jobs:
             --set-str CONFIG_LOCALVERSION "-perf-g245c86442170" \
             --disable CONFIG_LTO_CLANG \
             --disable CONFIG_THINLTO \
-            --disable CONFIG_TRIM_UNUSED_KSYMS \
-            --set-val CONFIG_LITTLE_CPU_MASK 63 \
-            --set-val CONFIG_BIG_CPU_MASK 192 \
-            --set-str CONFIG_MICROTRUST_TEE_VERSION "300"
+            --disable CONFIG_TRIM_UNUSED_KSYMS
 
-          sed -i '/^CONFIG_CUSTOM_KERNEL_LCM=/{s/dsi_panel_k19a_36_03_0c_dsc_vdo//g; s/  */ /g; s/" /"/g; s/ "/"/g}' out/.config
           make O=out CC=clang olddefconfig
 
           for cfg in CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_MULTIPORT; do
