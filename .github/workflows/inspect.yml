@@ -1,0 +1,40 @@
+name: Inspect Selene Kernel Trees
+
+on:
+  workflow_dispatch:
+
+jobs:
+  inspect:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check available branches
+        run: |
+          echo "=== xiaomi-selene branches ==="
+          git ls-remote --heads https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git || true
+          echo "=== YudhoPatrianto branches ==="
+          git ls-remote --heads https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git || true
+
+      - name: Inspect Android 13 (tiramisu) tree
+        run: |
+          if git clone --depth=1 -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git k13 2>/dev/null; then
+            echo "=== k13 Makefile ==="
+            head -n 5 k13/Makefile
+            echo "=== k13 Mali DDK ==="
+            find k13/drivers/misc/mediatek/gpu/gpu_mali -maxdepth 3 -type d 2>/dev/null || true
+            echo "=== k13 kernel/bpf ==="
+            ls -la k13/kernel/bpf
+            echo "=== k13 uname spoof check ==="
+            grep -nE "bpfload|netbpf|5\.4\.|4\.19\." k13/kernel/sys.c || echo "No uname spoof"
+          else
+            echo "YudhoPatrianto tiramisu tree not accessible"
+          fi
+
+      - name: Inspect xiaomi-selene lineage-23.0 BPF/BTF code
+        run: |
+          git clone --depth=1 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git k23
+          echo "=== k23 syscall.c BTF/BPF_F_LOCK ==="
+          grep -nE "BPF_BTF|btf_new_fd|BPF_F_LOCK|btf_fd|map_check_btf" k23/kernel/bpf/syscall.c || true
+          echo "=== k23 bpf_verifier_vlog ==="
+          grep -rn -A 30 "void bpf_verifier_vlog" k23/kernel/bpf/ || true
+          echo "=== k23 __btf_verifier_log ==="
+          grep -rn -A 25 "__btf_verifier_log(" k23/kernel/bpf/ || true
