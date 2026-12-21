@@ -26,7 +26,7 @@ jobs:
         run: |
           git clone --depth=1 -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git kernel
 
-      - name: Patch sched_avg.c, TEEI paths, and focaltech stubs
+      - name: Patch sched_avg.c, TEEI paths, Clang11 flags, and focaltech stubs
         working-directory: kernel
         run: |
           test ! -f kernel/bpf/btf.c || { echo "Unexpected btf.c found!"; exit 1; }
@@ -41,54 +41,41 @@ jobs:
           done
 
           python3 - << 'PY'
-          import re
+          import glob, os, re, subprocess
+
           p = "drivers/misc/mediatek/sched/sched_avg.c"
-          raw = open(p).read()
-          lines = raw.splitlines()
-          for idx in range(205, len(lines)):
-              print(f"{idx+1}: {lines[idx]}")
+          txt = open(p).read()
+          target = "#define MAX_UTIL_TRACKER_PERIODIC_MS 32"
+          if target in txt and f"{target}\n#endif" not in txt:
+              open(p, "w").write(txt.replace(target, f"{target}\n#endif", 1))
+              print("Fixed #endif in", p)
 
-          clean = re.sub(r'/\*.*?\*/', lambda m: '\n' * m.group(0).count('\n'), raw, flags=re.S)
-          clean = re.sub(r'//.*', '', clean)
-          clines = clean.splitlines()
+          clang = os.path.join(os.environ["GITHUB_WORKSPACE"], "clang/bin/clang")
+          mk_files = [
+              f for f in glob.glob("drivers/misc/mediatek/**/*", recursive=True)
+              if os.path.basename(f) in ("Makefile", "Kbuild")
+          ]
+          flag_re = re.compile(r'-W(?:no-)?[a-zA-Z0-9_=-]+')
+          flags = set()
+          for f in mk_files:
+              flags.update(flag_re.findall(open(f, errors="ignore").read()))
 
-          stack = []
-          for i, l in enumerate(clines):
-              m = re.match(r'^\s*#\s*(if|ifdef|ifndef|endif)\b', l)
-              if m:
-                  if m.group(1) == "endif":
-                      if stack: stack.pop()
-                  else:
-                      stack.append(i)
-
-          if stack:
-              start = stack[-1]
-              base_d = sum(l.count('{') - l.count('}') for l in clines[:start])
-              d, pos = base_d, len(lines)
-              if base_d > 0:
-                  for k in range(start + 1, len(clines)):
-                      nd = d + clines[k].count('{') - clines[k].count('}')
-                      if nd < base_d:
-                          pos = k
-                          break
-                      d = nd
-              else:
-                  seen = False
-                  for k in range(start + 1, len(clines)):
-                      prev = d
-                      d += clines[k].count('{') - clines[k].count('}')
-                      if d > 0: seen = True
-                      if seen and prev > 0 and d == 0:
-                          end = k + 1
-                          while end < len(clines) and (not clines[end].strip() or clines[end].lstrip().startswith("EXPORT_SYMBOL")):
-                              end += 1
-                          if not re.search(r'core_ctl|overutil', "\n".join(clines[end:end+15]), re.I):
-                              pos = end
-                              break
-                          seen = False
-              lines.insert(pos, "#endif")
-              open(p, "w").write("\n".join(lines) + "\n")
-              print(f"Patched {p}: inserted #endif at line {pos+1} (base_d={base_d})")
+          bad = [
+              fl for fl in sorted(flags, key=len, reverse=True)
+              if subprocess.run(
+                  [clang, "-Werror=unknown-warning-option", fl, "-fsyntax-only", "-x", "c", "/dev/null"],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+              ).returncode != 0
+          ]
+          print("Removing unsupported Clang 11 flags:", bad)
+          for f in mk_files:
+              s = open(f, errors="ignore").read()
+              ns = s
+              for fl in bad:
+                  ns = re.sub(r'(?<!\S)' + re.escape(fl) + r'(?!\S)', '', ns)
+              if ns != s:
+                  open(f, "w").write(ns)
+                  print("Cleaned", f)
           PY
 
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
@@ -99,6 +86,7 @@ jobs:
             done
             sed -i 's/#define FTS_AUTO_UPGRADE_EN[[:space:]]*1/#define FTS_AUTO_UPGRADE_EN 0/g' "$cfg"
           done
+
 
       - name: Configure from stock.config + 6 minimal k3s flags
         working-directory: kernel
