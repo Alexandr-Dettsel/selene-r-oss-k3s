@@ -1,4 +1,4 @@
-name: Inspect Selene BPF
+name: Inspect Selene Display
 
 on:
   workflow_dispatch:
@@ -9,38 +9,36 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fast sparse inspect (revive-selene + xiaomi-selene)
+      - name: Compare display/backlight/GPU in k23 vs tiramisu & stock.config
         run: |
-          for pair in \
-            "r414 4.14 https://github.com/revive-selene/android_kernel_xiaomi_selene.git" \
-            "rmain main https://github.com/revive-selene/android_kernel_xiaomi_selene.git" \
-            "k23 lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git"; do
-            set -- $pair
-            git clone --depth=1 --filter=blob:none --no-checkout -b "$2" "$3" "$1"
-          done
+          git clone --depth=80 --filter=blob:none --no-checkout -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git k23
+          git clone --depth=1 --filter=blob:none --no-checkout -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git t13
 
-          for d in r414 rmain; do
-            echo "================ $d ================"
-            git -C "$d" show HEAD:Makefile | head -n 5
-            echo "TEEI: $(git -C "$d" ls-tree --name-only HEAD:drivers/misc/mediatek/teei 2>/dev/null | tr '\n' ' ')"
-            echo "LCM 43_02_0b: $(git -C "$d" ls-tree --name-only HEAD:drivers/misc/mediatek/lcm 2>/dev/null | grep -E '43_02_0b|36_02_0a' | tr '\n' ' ')"
-            echo "MALI: $(git -C "$d" ls-tree --name-only HEAD:drivers/misc/mediatek/gpu/gpu_mali/mali_bifrost 2>/dev/null | grep r25p0 || echo NONE)"
-            echo "BPF btf.c: $(git -C "$d" ls-tree --name-only HEAD:kernel/bpf 2>/dev/null | grep -E 'btf|local_storage' | tr '\n' ' ' || echo CLEAN)"
-            echo "UNAME SPOOF:"
-            git -C "$d" show HEAD:kernel/sys.c 2>/dev/null | grep -nE "bpfload|netbpf|5\.4\.|4\.19\." || echo "  NONE"
-            echo "SPI CHECKS:"
-            git -C "$d" show HEAD:drivers/spi/spi-mt65xx.c 2>/dev/null | grep -nE "cs_gpios not specified|pad_num does not match" || echo "  NONE"
-          done
+          echo "=== k23 recent display/leds/gpu/ion commits ==="
+          git -C k23 log --oneline -n 40 -- \
+            drivers/misc/mediatek/lcm \
+            drivers/misc/mediatek/leds \
+            drivers/misc/mediatek/video \
+            drivers/misc/mediatek/gpu \
+            drivers/staging/android/ion || true
 
-          echo "================ k23 BPF/defconfig vs stock.config ================"
-          K23_DEF=$(git -C k23 ls-tree -r --name-only HEAD:arch/arm64/configs | grep -iE 'selene' | head -n 1)
-          echo "k23 defconfig: $K23_DEF"
-          echo "--- k23 BPF config ---"
-          git -C k23 show "HEAD:arch/arm64/configs/$K23_DEF" 2>/dev/null | grep -E "BPF|BTF|CGROUP|NETFILTER|MEMCG" || true
-          echo "--- stock.config BPF config ---"
-          grep -E "^CONFIG_(.*BPF.*|.*BTF.*|MEMCG|CGROUP_BPF)" stock.config || true
+          echo "=== k23 selene_defconfig (display/leds/gpu/ion/binder) ==="
+          git -C k23 show HEAD:arch/arm64/configs/selene_defconfig | grep -iE "LCM|DISP|FB|DRM|LED|BACKLIGHT|LM3697|KTD3136|OCP2131|MALI|GPU|ION|BINDER|TI_LMU" || true
 
-          echo "--- k23 map_create & btf_new_fd ---"
-          git -C k23 show HEAD:kernel/bpf/syscall.c | sed -n '500,565p'
-          echo "--- k23 btf_new_fd ---"
-          git -C k23 show HEAD:kernel/bpf/btf.c | grep -n -A 40 "^int btf_new_fd(" || true
+          echo "=== stock.config (display/leds/gpu/ion/binder) ==="
+          grep -iE "LCM|DISP|FB|DRM|LED|BACKLIGHT|LM3697|KTD3136|OCP2131|MALI|GPU|ION|BINDER|TI_LMU" stock.config | grep -v "^#" || true
+
+          echo "=== k23 lcm & leds/mt6768 & mali dirs ==="
+          git -C k23 ls-tree --name-only HEAD:drivers/misc/mediatek/lcm || true
+          git -C k23 ls-tree --name-only HEAD:drivers/misc/mediatek/leds/mt6768 || true
+          git -C k23 ls-tree --name-only HEAD:drivers/misc/mediatek/gpu/gpu_mali/mali_bifrost || true
+
+          git -C k23 checkout HEAD -- drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo drivers/misc/mediatek/leds
+          git -C t13 checkout HEAD -- drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo drivers/misc/mediatek/leds
+
+          echo "=== DIFF lcm 43_02_0b (t13 -> k23) ==="
+          diff -ru t13/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo k23/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo | head -n 80 || true
+
+          echo "=== DIFF leds (t13 -> k23, stat + key lines) ==="
+          diff -rq t13/drivers/misc/mediatek/leds k23/drivers/misc/mediatek/leds || true
+          diff -ru t13/drivers/misc/mediatek/leds/mt6768 k23/drivers/misc/mediatek/leds/mt6768 | head -n 100 || true
