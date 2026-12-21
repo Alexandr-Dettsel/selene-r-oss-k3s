@@ -76,7 +76,7 @@ jobs:
           open(p, "w").write(s)
           print(f"Patched BTF + BPF_DBG in {p}")
 
-          # 3. Guard bpf_verifier_vlog + dump verifier lines for netbpfload
+          # 3. Guard bpf_verifier_vlog + match stock 4.14.186 in check_return_code
           p = "kernel/bpf/verifier.c"
           s = open(p).read()
           old = "n = min(log->len_total - log->len_used - 1, n);"
@@ -88,8 +88,19 @@ jobs:
               '\t' + old
           )
           assert old in s, "bpf_verifier_vlog target not found"
-          open(p, "w").write(s.replace(old, rep, 1))
-          print(f"Patched bpf_verifier_vlog in {p}")
+          s = s.replace(old, rep, 1)
+
+          m_rc = re.search(r'(?:static\s+)?int\s+check_return_code\s*\([^)]*\)\s*\{', s)
+          assert m_rc, "check_return_code not found in verifier.c"
+          rc_start = m_rc.start()
+          rc_end = s.find("\n}", rc_start)
+          assert rc_end != -1, "end of check_return_code not found"
+          rc_body = s[rc_start:rc_end + 2]
+          rc_body_new, n_rc = re.subn(r'if\s*\(\s*!tnum_in\s*\(', 'if (0 && !tnum_in(', rc_body)
+          assert n_rc >= 1, f"tnum_in not found in check_return_code:\n{rc_body}"
+          s = s[:rc_start] + rc_body_new + s[rc_end + 2:]
+          open(p, "w").write(s)
+          print(f"Patched check_return_code ({n_rc}) and bpf_verifier_vlog in {p}")
 
           # 4. mtk_events.h BPF guard
           p2 = "include/trace/events/mtk_events.h"
