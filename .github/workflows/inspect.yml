@@ -7,33 +7,40 @@ jobs:
   inspect:
     runs-on: ubuntu-22.04
     steps:
-      - name: Inspect xiaomi-selene BPF/BTF code
+      - uses: actions/checkout@v4
+
+      - name: Fast sparse inspect (revive-selene + xiaomi-selene)
         run: |
-          echo "=== revive-selene branches ==="
-          git ls-remote --heads https://github.com/revive-selene/android_kernel_xiaomi_selene.git 2>/dev/null || true
+          for pair in \
+            "r414 4.14 https://github.com/revive-selene/android_kernel_xiaomi_selene.git" \
+            "rmain main https://github.com/revive-selene/android_kernel_xiaomi_selene.git" \
+            "k23 lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git"; do
+            set -- $pair
+            git clone --depth=1 --filter=blob:none --no-checkout -b "$2" "$3" "$1"
+          done
 
-          git clone --depth=1 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git k23
-          echo "=== kernel/bpf files ==="
-          ls -1 k23/kernel/bpf
+          for d in r414 rmain; do
+            echo "================ $d ================"
+            git -C "$d" show HEAD:Makefile | head -n 5
+            echo "TEEI: $(git -C "$d" ls-tree --name-only HEAD:drivers/misc/mediatek/teei 2>/dev/null | tr '\n' ' ')"
+            echo "LCM 43_02_0b: $(git -C "$d" ls-tree --name-only HEAD:drivers/misc/mediatek/lcm 2>/dev/null | grep -E '43_02_0b|36_02_0a' | tr '\n' ' ')"
+            echo "MALI: $(git -C "$d" ls-tree --name-only HEAD:drivers/misc/mediatek/gpu/gpu_mali/mali_bifrost 2>/dev/null | grep r25p0 || echo NONE)"
+            echo "BPF btf.c: $(git -C "$d" ls-tree --name-only HEAD:kernel/bpf 2>/dev/null | grep -E 'btf|local_storage' | tr '\n' ' ' || echo CLEAN)"
+            echo "UNAME SPOOF:"
+            git -C "$d" show HEAD:kernel/sys.c 2>/dev/null | grep -nE "bpfload|netbpf|5\.4\.|4\.19\." || echo "  NONE"
+            echo "SPI CHECKS:"
+            git -C "$d" show HEAD:drivers/spi/spi-mt65xx.c 2>/dev/null | grep -nE "cs_gpios not specified|pad_num does not match" || echo "  NONE"
+          done
 
-          python3 - << 'PY'
-          def show(path, needles, before=3, after=22):
-              try:
-                  lines = open(path, errors="ignore").read().splitlines()
-              except FileNotFoundError:
-                  print(f"MISSING: {path}")
-                  return
-              hits = [i for i, l in enumerate(lines) if any(n in l for n in needles)]
-              print(f"=== {path} (hits: {[h+1 for h in hits[:10]]}) ===")
-              shown = set()
-              for h in hits[:4]:
-                  for j in range(max(0, h - before), min(len(lines), h + after)):
-                      if j not in shown:
-                          print(f"  {j+1}: {lines[j]}")
-                          shown.add(j)
-                  print("  ---")
+          echo "================ k23 BPF/defconfig vs stock.config ================"
+          K23_DEF=$(git -C k23 ls-tree -r --name-only HEAD:arch/arm64/configs | grep -iE 'selene' | head -n 1)
+          echo "k23 defconfig: $K23_DEF"
+          echo "--- k23 BPF config ---"
+          git -C k23 show "HEAD:arch/arm64/configs/$K23_DEF" 2>/dev/null | grep -E "BPF|BTF|CGROUP|NETFILTER|MEMCG" || true
+          echo "--- stock.config BPF config ---"
+          grep -E "^CONFIG_(.*BPF.*|.*BTF.*|MEMCG|CGROUP_BPF)" stock.config || true
 
-          show("k23/kernel/bpf/syscall.c", ["bpf_btf_load(", "case BPF_BTF_LOAD", "btf_new_fd("], 3, 22)
-          show("k23/kernel/bpf/btf.c", ["int btf_new_fd(", "btf_verifier_log", "bpf_verifier_vlog"], 2, 18)
-          show("k23/kernel/bpf/verifier.c", ["bpf_verifier_vlog("], 2, 22)
-          PY
+          echo "--- k23 map_create & btf_new_fd ---"
+          git -C k23 show HEAD:kernel/bpf/syscall.c | sed -n '500,565p'
+          echo "--- k23 btf_new_fd ---"
+          git -C k23 show HEAD:kernel/bpf/btf.c | grep -n -A 40 "^int btf_new_fd(" || true
