@@ -52,17 +52,32 @@ jobs:
 
           sp = "drivers/spi/spi-mt65xx.c"
           stxt = open(sp).read()
-          stxt_new, sn = re.subn(
+          stxt, sn1 = re.subn(
               r'^([ \t]*)((?:(?:ret|err)\s*=\s*|return\s+)devm_spi_register_(?:master|controller)\s*\([^,]+,\s*(\w+)\s*\);)',
-              r'\g<1>{\n\g<1>\tint __pad_n = of_property_count_u32_elems(\g<3>->dev.parent->of_node, "mediatek,pad-select");\n\g<1>\tif (__pad_n > 0 && \g<3>->num_chipselect < (u16)__pad_n)\n\g<1>\t\t\g<3>->num_chipselect = (u16)__pad_n;\n\g<1>}\n\g<1>\g<2>',
+              r'\g<1>{\n\g<1>\tint __pad_n = of_property_count_u32_elems(\g<3>->dev.parent->of_node, "mediatek,pad-select");\n\g<1>\tif (__pad_n > 0)\n\g<1>\t\t\g<3>->num_chipselect = (u16)__pad_n;\n\g<1>}\n\g<1>\g<2>',
               stxt,
               count=1,
               flags=re.M,
           )
-          if sn != 1:
+          if sn1 != 1:
               raise SystemExit(f"Failed to patch {sp}: devm_spi_register_* not found")
-          open(sp, "w").write(stxt_new)
-          print("Patched num_chipselect from mediatek,pad-select in", sp)
+
+          stxt, sn2 = re.subn(
+              r'(cs_gpios not specified and num_chipselect > 1\\n"\s*\);\s*\n)'
+              r'(?:[ \t]*(?:ret|err)\s*=\s*-EINVAL;\s*\n)?'
+              r'[ \t]*(?:goto\s+\w+|return\s+-EINVAL);\s*\n',
+              r'\1',
+              stxt,
+              count=1,
+          )
+          if sn2 != 1:
+              raise SystemExit(f"Failed to patch {sp}: cs_gpios fatal goto not found")
+
+          open(sp, "w").write(stxt)
+          print("Patched spi-mt65xx.c: pad-select num_chipselect + non-fatal cs_gpios")
+          for line in stxt.splitlines():
+              if "cs_gpios" in line or "pad_num" in line or "devm_spi_register_" in line:
+                  print("  ", line)
 
           clang = os.path.join(os.environ["GITHUB_WORKSPACE"], "clang/bin/clang")
           mk_files = [
