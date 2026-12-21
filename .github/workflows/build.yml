@@ -73,7 +73,7 @@ jobs:
             done
             sed -i 's/#define FTS_AUTO_UPGRADE_EN[[:space:]]*1/#define FTS_AUTO_UPGRADE_EN 0/g' "$cfg"
           done
-          
+
       - name: Configure from stock.config + 6 minimal k3s flags
         working-directory: kernel
         run: |
@@ -144,7 +144,7 @@ jobs:
           lines = cfg.splitlines()
           changed = False
 
-          # 1. Fill empty Kconfig symbols (e.g. LITTLE/BIG_CPU_MASK)
+          # 1. Fill empty Kconfig symbols (LITTLE/BIG_CPU_MASK)
           for i, line in enumerate(lines):
               m = re.match(r'^(CONFIG_[A-Z0-9_]+)=$', line)
               if not m:
@@ -160,13 +160,11 @@ jobs:
               print(f"Filled empty Kconfig symbol: {sym}={val}")
               changed = True
 
-          # 2. Match CONFIG_MICROTRUST_TEE_VERSION and fix teei_client_main.h include path
+          # 2. Match CONFIG_MICROTRUST_TEE_VERSION and patch all Makefiles needing teei_client_main.h
           teei_headers = sorted(glob.glob("drivers/misc/mediatek/teei/**/teei_client_main.h", recursive=True))
           if not teei_headers:
               teei_headers = sorted(glob.glob("**/teei_client_main.h", recursive=True))
-          print("Found teei_client_main.h:", teei_headers)
           if not teei_headers:
-              print("drivers/misc/mediatek/teei contents:", glob.glob("drivers/misc/mediatek/teei/*"))
               raise SystemExit("STOPPING EARLY: teei_client_main.h not found in kernel tree!")
 
           repo_tee_ver = repo_vals.get("CONFIG_MICROTRUST_TEE_VERSION", "").strip('"')
@@ -197,17 +195,23 @@ jobs:
                           lines[i] = new_line
                           changed = True
 
-          spm_mk = "drivers/misc/mediatek/base/power/spm/common/Makefile"
-          if os.path.exists(spm_mk):
-              with open(spm_mk) as f:
-                  mk_txt = f.read()
-              inc_line = f"ccflags-y += -I$(srctree)/{hdr_dir}"
-              if inc_line not in mk_txt:
-                  with open(spm_mk, "a") as f:
-                      f.write(f"\n{inc_line}\n")
-                  print(f"Patched {spm_mk}: {inc_line}")
+          inc_line = f"ccflags-y += -I$(srctree)/{hdr_dir}"
+          for cpath in sorted(glob.glob("drivers/misc/mediatek/**/*.c", recursive=True)):
+              if "/teei/" in cpath:
+                  continue
+              with open(cpath, errors="ignore") as f:
+                  if "teei_client_main.h" not in f.read():
+                      continue
+              mk = os.path.join(os.path.dirname(cpath), "Makefile")
+              if os.path.exists(mk):
+                  with open(mk) as f:
+                      mk_txt = f.read()
+                  if inc_line not in mk_txt:
+                      with open(mk, "a") as f:
+                          f.write(f"\n{inc_line}\n")
+                      print(f"Patched {mk}: {inc_line}")
 
-          # 3. Filter imgsensor/lcm entries absent in this tree so make won't fail later
+          # 3. Filter imgsensor/lcm entries absent in this tree
           avail_img = {
               os.path.basename(p)
               for p in glob.glob("drivers/misc/mediatek/imgsensor/src/**", recursive=True)
@@ -241,14 +245,72 @@ jobs:
           if changed:
               with open("out/.config", "w") as f:
                   f.write("\n".join(lines) + "\n")
-          PY
 
-          make O=out CC=clang olddefconfig
-          grep -E "^CONFIG_(LITTLE|BIG|PRIME)_CPU_MASK=|^CONFIG_MICROTRUST_TEE_VERSION=" out/.config || true
+          # 4. Fix unterminated #ifdef in drivers/misc/mediatek/sched/sched_avg.c and scan remaining MTK .c files
+          def strip_comments_and_strings(src):
+              out = []
+              i, n = 0, len(src)
+              while i < n:
+                  c = src[i]
+                  if c == '/' and i + 1 < n and src[i + 1] == '/':
+                      while i < n and src[i] != '\n':
+                          out.append(' ')
+                          i += 1
+                  elif c == '/' and i + 1 < n and src[i + 1] == '*':
+                      out.append('  ')
+                      i += 2
+                      while i + 1 < n and not (src[i] == '*' and src[i + 1] == '/'):
+                          out.append('\n' if src[i] == '\n' else ' ')
+                          i += 1
+                      if i + 1 < n:
+                          out.append('  ')
+                          i += 2
+                  elif c in ('"', "'"):
+                      q = c
+                      out.append(' ')
+                      i += 1
+                      while i < n and src[i] != q:
+                          if src[i] == '\\' and i + 1 < n:
+                              out.append(' \n' if src[i + 1] == '\n' else '  ')
+                              i += 2
+                          else:
+                              out.append('\n' if src[i] == '\n' else ' ')
+                              i += 1
+                      if i < n:
+                          out.append(' ')
+                          i += 1
+                  else:
+                      out.append(c)
+                      i += 1
+              return "".join(out)
 
-          for cfg in CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_MULTIPORT; do
-            grep -q "^${cfg}=y$" out/.config || { echo "FAILED TO ENABLE: ${cfg}"; exit 1; }
-          done
+          def unclosed_ifs(clean_lines):
+              stack = []
+              for idx, l in enumerate(clean_lines):
+                  m = re.match(r'^\s*#\s*(if|ifdef|ifndef|endif)\b', l)
+                  if not m:
+                      continue
+                  kw = m.group(1)
+                  if kw in ("if", "ifdef", "ifndef"):
+                      stack.append((idx, l.strip()))
+                  elif kw == "endif" and stack:
+                      stack.pop()
+              return stack
+
+          def fix_unclosed_file(path):
+              with open(path, errors="ignore") as f:
+                  raw = f.read()
+              raw_lines = raw.splitlines()
+              clean_lines = strip_comments_and_strings(raw).splitlines()
+              stack = unclosed_ifs(clean_lines)
+              if not stack:
+                  return
+              print(f"=== Found {len(stack)} unclosed #if in {path}: {stack} ===")
+              start_idx, directive = stack[-1]
+              lo = max(0, start_idx - 5)
+              hi = min(len(raw_lines), start_idx + 70)
+              for ln in range(lo, hi):
+                  print(
 
 
       - name: Compile Kernel (Image.gz)
