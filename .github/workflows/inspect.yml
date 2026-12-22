@@ -1,38 +1,259 @@
-name: Check MT6382 & 43_02_0b Exact Diff
+name: Build Selene MIUI14 k3s Kernel (4.14.356 + K19A Display Fix)
 
 on:
   workflow_dispatch:
 
 jobs:
-  inspect:
+  build:
     runs-on: ubuntu-22.04
+    timeout-minutes: 25
     steps:
-      - name: Inspect mt6382_connected, 43_02_0b PLL/DSC, ocp2131_bias & commits
+      - name: Checkout repo (with stock.config)
+        uses: actions/checkout@v4
+
+      - name: Install minimal build dependencies (~8 MB)
         run: |
-          git clone --depth=150 --filter=blob:none --no-checkout -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git k23
-          git clone --depth=1 --filter=blob:none --no-checkout -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git t13
+          sudo apt-get update -o Acquire::http::Timeout=15
+          sudo apt-get install -y --no-install-recommends \
+            ccache libelf-dev binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
 
-          FILES="
-            drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c
-            drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c
-            drivers/misc/mediatek/lcm/ocp2131_bias.c
-            drivers/misc/mediatek/video/mt6768/videox/disp_lowpower.c
-          "
-          git -C k23 checkout HEAD -- $FILES
-          git -C t13 checkout HEAD -- $FILES
+      - name: Cache AOSP Clang 11 (r383902)
+        uses: actions/cache@v4
+        with:
+          path: clang
+          key: aosp-clang-r383902
+          save-always: true
 
-          echo "=== 1. ddp_disp_bdg.c around mt6382_connected = -1 ==="
-          grep -n -C 12 "mt6382_connected = -1" k23/drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c || true
+      - name: Download AOSP Clang 11 (if not cached)
+        run: |
+          if [ ! -x clang/bin/clang ]; then
+            mkdir -p clang
+            curl -sL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz" | tar -xz -C clang
+          fi
 
-          echo "=== 2. 43_02_0b lines 615..665 (t13 vs k23) ==="
-          sed -n '615,665p' t13/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c > /tmp/t13_p.txt
-          sed -n '615,665p' k23/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c > /tmp/k23_p.txt
-          diff -u -B -w /tmp/t13_p.txt /tmp/k23_p.txt || true
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-k23-${{ github.run_id }}
+          restore-keys: |
+            ccache-k23-
 
-          echo "=== 3. ocp2131_bias.c diff ==="
-          diff -u -B -w t13/drivers/misc/mediatek/lcm/ocp2131_bias.c k23/drivers/misc/mediatek/lcm/ocp2131_bias.c | head -n 30 || true
+      - name: Clone xiaomi-selene (lineage-23.0 / 4.14.356)
+        run: |
+          git clone --depth=1 -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-          echo "=== 4. commits 376da26 & 8269d88 ==="
-          git -C k23 show 376da26 8269d88 -- \
-            drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c \
-            drivers/misc/mediatek/video/mt6768/videox/disp_lowpower.c || true
+      - name: Patch K19A panel timings, CMDQ BDG IRQ mask & Clang 11 flags
+        working-directory: kernel
+        run: |
+          # 1. Restore stock K19A timings (VFP=54, HSA/HBP/HFP=22/22/165) for 43_02_0b panel
+          curl -fsSL "https://raw.githubusercontent.com/YudhoPatrianto/android_kernel_xiaomi_selene/tiramisu/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c" \
+            -o drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c
+          grep -q "vertical_frontporch = 54" drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c
+
+          # 2. Restore HQ-145948 CMDQ_THR_MAX_COUNT IRQ mask guard in cmdq-bdg-mailbox.c (if macro exists)
+          python3 - << 'PY'
+          p = "drivers/misc/mediatek/cmdq/bridge/cmdq-bdg-mailbox.c"
+          h = "drivers/misc/mediatek/cmdq/bridge/cmdq-bdg.h"
+          txt = open(p).read()
+          htxt = open(h).read() if __import__("os").path.exists(h) else ""
+          if "CMDQ_THR_MAX_COUNT" in (txt + htxt) and "for_each_clear_bit(bit, &irq, 32)" in txt:
+              txt = txt.replace("for_each_clear_bit(bit, &irq, 32)", "for_each_clear_bit(bit, &irq, CMDQ_THR_MAX_COUNT)")
+              open(p, "w").write(txt)
+              print("Patched CMDQ_THR_MAX_COUNT in", p)
+          PY
+
+          # 3. Log mt6382_connected context (no extra inspect run needed)
+          grep -n -C 8 "mt6382_connected = -1" drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c || true
+
+          # 4. Strip any -Wno-* flags unsupported by Clang 11
+          CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
+          import os, re, subprocess
+          clang = os.environ["CLANG_BIN"]
+          files, flags = [], set()
+          for root, _, fns in os.walk("."):
+              if root.startswith("./out") or "/.git" in root:
+                  continue
+              for fn in fns:
+                  if fn in ("Makefile", "Kbuild") or fn.endswith(".mk"):
+                      p = os.path.join(root, fn)
+                      txt = open(p, errors="ignore").read()
+                      found = re.findall(r'(?<=[\s=])(-Wno-[a-zA-Z0-9_-]+)(?=\s|\\|$)', txt)
+                      if found:
+                          files.append(p)
+                          flags.update(found)
+          bad = [fl for fl in sorted(flags) if subprocess.run(
+              [clang, "-Werror=unknown-warning-option", fl, "-x", "c", "-c", "/dev/null", "-o", "/dev/null"],
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0]
+          if bad:
+              pat = re.compile(r'(?<=[\s=])(?:' + '|'.join(re.escape(f) for f in bad) + r')(?=\s|\\|$)')
+              for p in files:
+                  txt = open(p, errors="ignore").read()
+                  new_txt = pat.sub('', txt)
+                  if new_txt != txt:
+                      open(p, "w").write(new_txt)
+              print("Stripped unsupported Clang 11 flags:", bad)
+          PY
+
+          # 5. Ensure focaltech firmware stubs (if needed)
+          for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
+            dir=$(dirname "$cfg")
+            for f in $(grep -oE '"[^"]+\.i"' "$cfg" | tr -d '"' || true); do
+              mkdir -p "$dir/$(dirname "$f")"
+              [ -f "$dir/$f" ] || echo "0x00" > "$dir/$f"
+            done
+            sed -i 's/#define FTS_AUTO_UPGRADE_EN[[:space:]]*1/#define FTS_AUTO_UPGRADE_EN 0/g' "$cfg"
+          done
+
+      - name: Configure from stock.config + full k3s flags
+        working-directory: kernel
+        run: |
+          export PATH="${{ github.workspace }}/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+
+          test -f ../stock.config || { echo "stock.config not found in repo root!"; exit 1; }
+          rm -f kernel/config_data.h kernel/config_data.gz
+          mkdir -p out
+          cp ../stock.config out/.config
+
+          chmod +x scripts/config
+
+          TEEI_HDR=$(find drivers/misc/mediatek/teei -name "teei_client_main.h" 2>/dev/null | head -n 1 || true)
+          if [ -n "$TEEI_HDR" ]; then
+            TEEI_VER=$(echo "$TEEI_HDR" | sed -n 's|drivers/misc/mediatek/teei/\([^/]*\)/.*|\1|p')
+            echo "Found TEEI header: $TEEI_HDR (version=$TEEI_VER)"
+            [ -n "$TEEI_VER" ] && ./scripts/config --file out/.config --set-str CONFIG_MICROTRUST_TEE_VERSION "$TEEI_VER"
+          fi
+
+          ./scripts/config --file out/.config \
+            --enable CONFIG_IKCONFIG \
+            --enable CONFIG_IKCONFIG_PROC \
+            --enable CONFIG_LM3697_SUPPORT \
+            --enable CONFIG_KTD3136_SUPPORT \
+            --enable CONFIG_MFD_TI_LMU \
+            --enable CONFIG_MTK_MT6382_BDG \
+            --enable CONFIG_TOUCHSCREEN_NT36672C \
+            --enable CONFIG_SYSVIPC \
+            --enable CONFIG_NAMESPACES \
+            --enable CONFIG_UTS_NS \
+            --enable CONFIG_IPC_NS \
+            --enable CONFIG_PID_NS \
+            --enable CONFIG_NET_NS \
+            --enable CONFIG_POSIX_MQUEUE \
+            --enable CONFIG_CGROUPS \
+            --enable CONFIG_CGROUP_PIDS \
+            --enable CONFIG_CGROUP_DEVICE \
+            --enable CONFIG_CGROUP_CPUACCT \
+            --enable CONFIG_CGROUP_FREEZER \
+            --enable CONFIG_CGROUP_SCHED \
+            --enable CONFIG_CPUSETS \
+            --enable CONFIG_MEMCG \
+            --enable CONFIG_CFS_BANDWIDTH \
+            --enable CONFIG_BRIDGE \
+            --enable CONFIG_NETFILTER_ADVANCED \
+            --enable CONFIG_BRIDGE_NETFILTER \
+            --enable CONFIG_VETH \
+            --enable CONFIG_VXLAN \
+            --enable CONFIG_OVERLAY_FS \
+            --enable CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
+            --enable CONFIG_NETFILTER_XT_MATCH_MULTIPORT \
+            --enable CONFIG_NETFILTER_XT_MATCH_COMMENT \
+            --enable CONFIG_NETFILTER_XT_MATCH_STATISTIC \
+            --enable CONFIG_IP_VS \
+            --enable CONFIG_IP_VS_NFCT \
+            --enable CONFIG_IP_VS_PROTO_TCP \
+            --enable CONFIG_IP_VS_PROTO_UDP \
+            --enable CONFIG_IP_VS_RR \
+            --enable CONFIG_NETFILTER_XT_MATCH_IPVS \
+            --disable CONFIG_LOCALVERSION_AUTO \
+            --set-str CONFIG_LOCALVERSION "-perf-g245c86442170" \
+            --disable CONFIG_LTO_CLANG \
+            --disable CONFIG_THINLTO \
+            --disable CONFIG_TRIM_UNUSED_KSYMS
+
+          make O=out CC=clang olddefconfig
+
+          for opt in \
+            CONFIG_SYSVIPC CONFIG_IPC_NS CONFIG_POSIX_MQUEUE \
+            CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER \
+            CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
+            CONFIG_NETFILTER_XT_MATCH_MULTIPORT CONFIG_NETFILTER_XT_MATCH_IPVS \
+            CONFIG_LM3697_SUPPORT CONFIG_MTK_MT6382_BDG CONFIG_TOUCHSCREEN_NT36672C; do
+            grep -qx "${opt}=y" out/.config || { echo "FAILED TO ENABLE: ${opt}=y"; exit 1; }
+          done
+          echo "ALL K3S + K19A DISPLAY CONFIGS VERIFIED (=y)"
+
+      - name: Compile Kernel (Image.gz with ccache)
+        working-directory: kernel
+        run: |
+          export CCACHE_DIR="${{ github.workspace }}/.ccache"
+          export CCACHE_BASEDIR="${{ github.workspace }}"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_COMPILERCHECK=content
+          ccache -M 2G
+
+          mkdir -p "${{ github.workspace }}/ccache-bin"
+          cat << EOF > "${{ github.workspace }}/ccache-bin/clang"
+          #!/bin/sh
+          exec /usr/bin/ccache "${{ github.workspace }}/clang/bin/clang" "\$@"
+          EOF
+          chmod +x "${{ github.workspace }}/ccache-bin/clang"
+
+          export PATH="${{ github.workspace }}/ccache-bin:${{ github.workspace }}/clang/bin:$PATH"
+          export ARCH=arm64
+          export SUBARCH=arm64
+          for t in arm-linux-gnu arm-linux-androideabi; do
+            ln -sf /usr/bin/arm-linux-gnueabi-ld "${{ github.workspace }}/clang/bin/${t}-ld"
+            ln -sf /usr/bin/arm-linux-gnueabi-ld.bfd "${{ github.workspace }}/clang/bin/${t}-ld.bfd"
+          done
+
+          MAKE_ARGS=(
+            O=out
+            CC=clang
+            LD=ld.lld
+            LD_COMPAT=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CLANG_TRIPLE_ARM32=arm-linux-gnueabi-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+          )
+
+          # Fast smoke test of patched display/bridge files first
+          make -j$(nproc) "${MAKE_ARGS[@]}" prepare
+          make "${MAKE_ARGS[@]}" \
+            drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.o \
+            drivers/misc/mediatek/cmdq/bridge/cmdq-bdg-mailbox.o
+
+          # Full kernel build
+          make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
+          ccache -s
+
+      - name: Save ccache (even on failure)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-k23-${{ github.run_id }}
+
+      - name: Package AnyKernel3 Zip (Image.gz only)
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
+          cp kernel/out/arch/arm64/boot/Image.gz ak3/
+          sed -i 's/do\.devicecheck=1/do.devicecheck=0/g' ak3/anykernel.sh
+          sed -i 's|/dev/block/platform/omap/omap_hsmmc.0/by-name/boot|/dev/block/by-name/boot|g' ak3/anykernel.sh
+          sed -i 's/\(is_slot_device\|IS_SLOT_DEVICE\)=0/\1=1/g' ak3/anykernel.sh
+          cd ak3 && zip -r9 ../selene-k3s-4.14.356-k19a.zip * -x .git README.md *placeholder
+
+      - name: Upload Kernel Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: selene-k3s-4.14.356-k19a
+          path: selene-k3s-4.14.356-k19a.zip
