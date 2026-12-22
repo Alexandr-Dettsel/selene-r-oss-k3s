@@ -1,4 +1,4 @@
-name: Inspect Selene PQ/ESD
+name: Inspect Display Diff
 
 on:
   workflow_dispatch:
@@ -7,9 +7,29 @@ jobs:
   inspect:
     runs-on: ubuntu-22.04
     steps:
-      - name: Show commits 8269d88 and 81da88c in lineage-23.0
+      - uses: actions/checkout@v4
+
+      - name: Compare display configs & DTS in k23 vs stock.config
         run: |
-          git clone --depth=200 --filter=blob:none --no-checkout -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git k23
-          git -C k23 show 8269d88 || true
-          echo "=== 81da88c stat ==="
-          git -C k23 show --stat 81da88c || true
+          git clone --depth=80 --filter=blob:none --no-checkout -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git k23
+
+          echo "=== k23 defconfigs ==="
+          git -C k23 ls-tree --name-only HEAD:arch/arm64/configs | grep -iE "selene|stock|k19" || true
+
+          echo "=== k23 DTS commits ==="
+          git -C k23 log --oneline -n 30 -- arch/arm64/boot/dts || true
+
+          git -C k23 checkout HEAD -- arch/arm64/configs/selene_defconfig
+          git -C k23 checkout HEAD -- arch/arm64/configs/stock_defconfig 2>/dev/null || true
+
+          echo "=== stock.config (display/bdg/aal/pq/esd/bkl/pwm) ==="
+          grep -iE "BDG|6382|AAL|PQ|ESD|DSC|LCM|DISP|LMU|LM3697|KTD313|CMDQ|MTK_FB|BACKLIGHT|PWM|MTK_LEDS" stock.config | sort > /tmp/s.txt
+          cat /tmp/s.txt
+
+          echo "=== k23 selene_defconfig (display) ==="
+          grep -iE "BDG|6382|AAL|PQ|ESD|DSC|LCM|DISP|LMU|LM3697|KTD313|CMDQ|MTK_FB|BACKLIGHT|PWM|MTK_LEDS" k23/arch/arm64/configs/selene_defconfig | sort
+
+          if [ -f k23/arch/arm64/configs/stock_defconfig ]; then
+            echo "=== k23 stock_defconfig (display) ==="
+            grep -iE "BDG|6382|AAL|PQ|ESD|DSC|LCM|DISP|LMU|LM3697|KTD313|CMDQ|MTK_FB|BACKLIGHT|PWM|MTK_LEDS" k23/arch/arm64/configs/stock_defconfig | sort
+          fi
