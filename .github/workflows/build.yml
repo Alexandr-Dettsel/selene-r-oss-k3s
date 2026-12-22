@@ -1,4 +1,4 @@
-name: Build Selene MIUI14 k3s Kernel (4.14.356 + BTF EINVAL + K19A)
+name: Build Selene MIUI14 k3s Kernel (4.14.356 + Remove 5.4 uname hack + K19A)
 
 on:
   workflow_dispatch:
@@ -42,9 +42,23 @@ jobs:
         run: |
           git clone --depth=1 -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Patch K19A timings, mtk_events, BTF->EINVAL, verifier guard & Clang 11 flags
+      - name: Patch K19A timings, remove fake 5.4.186 uname, mtk_events, BTF->EINVAL & Clang 11 flags
         working-directory: kernel
         run: |
+          # 1. Remove fake 5.4.186 uname hack in kernel/sys.c (breaks MIUI 14 netbpfload/netd)
+          python3 - << 'PY'
+          import re
+          p = "kernel/sys.c"
+          txt = open(p).read()
+          pat = re.compile(r'[ \t]*if\s*\(\s*!strncmp\(current->comm,\s*"bpfloader".*?\}', re.S)
+          new_txt, n = pat.subn('', txt, count=1)
+          assert n == 1, "fake uname block not found in kernel/sys.c"
+          assert "5.4.186" not in new_txt, "5.4.186 still present in kernel/sys.c"
+          open(p, "w").write(new_txt)
+          print("Removed fake 5.4.186 uname hack from", p)
+          PY
+
+          # 2. Patch only K19A timings (VFP=54, HSA/HBP/HFP=22/22/165) in 43_02_0b driver
           python3 - << 'PY'
           p = "drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c"
           txt = open(p).read()
@@ -62,6 +76,7 @@ jobs:
           print("Patched K19A timings in", p)
           PY
 
+          # 3. Fix mtk_events.h (>12 args breaking bpf_probe.h)
           python3 - << 'PY'
           import re
           p = "include/trace/events/mtk_events.h"
@@ -87,6 +102,7 @@ jobs:
           print(f"Patched BPF_EVENTS guard in {p} ({n} replacement)")
           PY
 
+          # 4. Return -EINVAL for backported BTF syscalls (matches stock 4.14.186)
           python3 - << 'PY'
           import re
           p = "kernel/bpf/syscall.c"
@@ -103,6 +119,7 @@ jobs:
           open(p, "w").write(txt)
           PY
 
+          # 5. Keep NULL kbuf guard in bpf_verifier_vlog
           python3 - << 'PY'
           import re
           p = "kernel/bpf/verifier.c"
@@ -123,6 +140,7 @@ jobs:
           print("Patched NULL kbuf guard in kernel/bpf/verifier.c")
           PY
 
+          # 6. Strip any -Wno-* flags unsupported by Clang 11
           CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
           import os, re, subprocess
           clang = os.environ["CLANG_BIN"]
@@ -151,6 +169,7 @@ jobs:
               print("Stripped unsupported Clang 11 flags:", bad)
           PY
 
+          # 7. Ensure focaltech firmware stubs (if needed)
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
             dir=$(dirname "$cfg")
             for f in $(grep -oE '"[^"]+\.i"' "$cfg" | tr -d '"' || true); do
@@ -278,7 +297,7 @@ jobs:
           )
 
           make -j$(nproc) "${MAKE_ARGS[@]}" prepare
-          make "${MAKE_ARGS[@]}" kernel/bpf/syscall.o kernel/bpf/verifier.o kernel/trace/trace.o \
+          make "${MAKE_ARGS[@]}" kernel/sys.o kernel/bpf/syscall.o kernel/bpf/verifier.o kernel/trace/trace.o \
             drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.o
           make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
           ccache -s
@@ -298,11 +317,11 @@ jobs:
           sed -i 's/do\.devicecheck=1/do.devicecheck=0/g' ak3/anykernel.sh
           sed -i 's|/dev/block/platform/omap/omap_hsmmc.0/by-name/boot|/dev/block/by-name/boot|g' ak3/anykernel.sh
           sed -i 's/\(is_slot_device\|IS_SLOT_DEVICE\)=0/\1=1/g' ak3/anykernel.sh
-          cd ak3 && zip -r9 ../selene-k3s-4.14.356-btf-fix.zip * -x .git README.md *placeholder
+          cd ak3 && zip -r9 ../selene-k3s-4.14.356-uname-fix.zip * -x .git README.md *placeholder
 
       - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: selene-k3s-4.14.356-btf-fix
-          path: selene-k3s-4.14.356-btf-fix.zip
+          name: selene-k3s-4.14.356-uname-fix
+          path: selene-k3s-4.14.356-uname-fix.zip
 # END OF WORKFLOW
