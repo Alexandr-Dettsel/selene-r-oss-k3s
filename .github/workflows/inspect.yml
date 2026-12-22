@@ -1,4 +1,4 @@
-name: Inspect Exact 4.14.356 Display Tail
+name: Check 4.14.356 Display Patch
 
 on:
   workflow_dispatch:
@@ -7,35 +7,17 @@ jobs:
   inspect:
     runs-on: ubuntu-22.04
     steps:
-      - name: Check remaining diffs in 43_02_0b, leds/mt6768, and k23 display commits
+      - name: Show 43_02_0b tail diff & k23 display commits (compact)
         run: |
           git clone --depth=150 --filter=blob:none --no-checkout -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git k23
           git clone --depth=1 --filter=blob:none --no-checkout -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git t13
 
-          echo "=== 1. K23 COMMITS IN LCM / LEDS / VIDEO / CMDQ ==="
-          git -C k23 log --oneline -n 20 -- \
-            drivers/misc/mediatek/lcm \
-            drivers/misc/mediatek/leds \
-            drivers/misc/mediatek/video/mt6768 \
-            drivers/misc/mediatek/cmdq || true
+          echo "=== COMMITS 8269d88 & 376da26 ==="
+          git -C k23 show --stat 8269d88 376da26 || true
 
-          FILES="
-            drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c
-            drivers/misc/mediatek/leds/mtk_leds_drv.c
-            drivers/misc/mediatek/leds/mt6768
-            drivers/misc/mediatek/cmdq/v3/cmdq_device.c
-          "
-          git -C k23 checkout HEAD -- $FILES
-          git -C t13 checkout HEAD -- $FILES
+          P="drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c"
+          git -C k23 checkout HEAD -- "$P"
+          git -C t13 checkout HEAD -- "$P"
 
-          echo "=== 2. 43_02_0b DIFF (lines 620..end) ==="
-          diff -u -B -w \
-            <(sed -n '620,$p' t13/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c) \
-            <(sed -n '620,$p' k23/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c) || true
-
-          echo "=== 3. LEDS (mtk_leds_drv.c + mt6768/) DIFF ==="
-          diff -ru -B -w t13/drivers/misc/mediatek/leds/mtk_leds_drv.c k23/drivers/misc/mediatek/leds/mtk_leds_drv.c || true
-          diff -ru -B -w t13/drivers/misc/mediatek/leds/mt6768 k23/drivers/misc/mediatek/leds/mt6768 || true
-
-          echo "=== 4. cmdq_register_device DIFF (cmdq_device.c) ==="
-          diff -u -B -w t13/drivers/misc/mediatek/cmdq/v3/cmdq_device.c k23/drivers/misc/mediatek/cmdq/v3/cmdq_device.c | head -n 50 || true
+          echo "=== 43_02_0b DIFF (lines 615..end, +/- only) ==="
+          diff -u -B -w <(sed -n '615,$p' "t13/$P") <(sed -n '615,$p' "k23/$P") | grep -E '^(@@|[+-])' | head -n 55 || true
