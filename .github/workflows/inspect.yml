@@ -1,4 +1,4 @@
-name: Inspect Tiramisu Boot Safety
+name: Pre-Flash Audit Tiramisu
 
 on:
   workflow_dispatch:
@@ -7,36 +7,34 @@ jobs:
   inspect:
     runs-on: ubuntu-22.04
     steps:
-      - name: Check tiramisu version, BPF, sys.c, configs, and recent commits
+      - uses: actions/checkout@v4
+
+      - name: Audit BPF, BDG/CMDQ, KernelSU hooks, and stock_defconfig in tiramisu
         run: |
-          git clone --depth=40 --filter=blob:none --no-checkout -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git t13
-
-          echo "=== RECENT COMMITS ==="
-          git -C t13 log --oneline -n 25
-
-          echo "=== COMMITS IN BPF / VIDEO / CMDQ ==="
-          git -C t13 log --oneline -n 15 -- kernel/bpf drivers/misc/mediatek/video drivers/misc/mediatek/cmdq || true
-
-          echo "=== DEFCONFIGS ==="
-          git -C t13 ls-tree --name-only HEAD:arch/arm64/configs | grep -iE "selene|k19|stock|miui|eos" || true
+          git clone --depth=1 --filter=blob:none --no-checkout -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git t13
 
           git -C t13 checkout HEAD -- \
-            Makefile \
-            kernel/sys.c \
-            kernel/bpf/syscall.c \
+            arch/arm64/configs/stock_defconfig \
             kernel/bpf/verifier.c \
+            kernel/bpf/syscall.c \
             include/uapi/linux/bpf.h \
-            include/trace/events/mtk_events.h
+            fs/exec.c \
+            drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c \
+            drivers/misc/mediatek/cmdq/v3/cmdq_device.c
 
-          echo "=== MAKEFILE VERSION ==="
-          head -n 6 t13/Makefile
+          echo "=== 1. BPF check_return_code & cgroup/btf in t13 ==="
+          grep -n -E "check_return_code|tnum_in|BPF_PROG_TYPE_CGROUP_SKB|BPF_MAP_TYPE_HASH|btf" \
+            t13/kernel/bpf/verifier.c t13/kernel/bpf/syscall.c | head -n 35 || true
 
-          echo "=== UNAME SPOOF CHECK ==="
-          grep -n -E "tmp\.release|5\.4\." t13/kernel/sys.c || true
+          echo "=== 2. KernelSU hooks check ==="
+          git -C t13 ls-tree HEAD -- drivers/kernelsu || true
+          grep -n -i "ksu" t13/fs/exec.c || true
 
-          echo "=== BPF / BTF CHECK ==="
-          grep -n -E "btf_new_fd|btf_get_fd_by_id|BPF_MAP_TYPE_RINGBUF|BPF_F_RDONLY_PROG" t13/kernel/bpf/syscall.c t13/include/uapi/linux/bpf.h || true
-          echo "--- check_return_code ---"
-          grep -n -A 25 "int check_return_code" t13/kernel/bpf/verifier.c | head -n 30 || true
-          echo "--- bpf_probe.h ---"
-          git -C t13 ls-tree HEAD -- include/trace/bpf_probe.h || true
+          echo "=== 3. disp_init_bdg_gce_obj & cmdq_register_device in t13 ==="
+          grep -n -A 25 "disp_init_bdg_gce_obj(" t13/drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c || true
+          grep -n -A 25 "cmdq_register_device(" t13/drivers/misc/mediatek/cmdq/v3/cmdq_device.c || true
+
+          echo "=== 4. Critical config diff: our stock.config vs t13 stock_defconfig ==="
+          grep -E "^CONFIG_(BPF|CGROUP_BPF|MTK_CMDQ|MTK_MT6382|LM3697|KTD3136|CUSTOM_KERNEL_LCM|TOUCHSCREEN_|MTK_COMBO|WLAN|F2FS|FS_ENCRYPTION|DM_VERITY|SECURITY_SELINUX|KSU)" stock.config | sort > /tmp/our.cfg
+          grep -E "^CONFIG_(BPF|CGROUP_BPF|MTK_CMDQ|MTK_MT6382|LM3697|KTD3136|CUSTOM_KERNEL_LCM|TOUCHSCREEN_|MTK_COMBO|WLAN|F2FS|FS_ENCRYPTION|DM_VERITY|SECURITY_SELINUX|KSU)" t13/arch/arm64/configs/stock_defconfig | sort > /tmp/t13.cfg
+          diff -u /tmp/our.cfg /tmp/t13.cfg || true
