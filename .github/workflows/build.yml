@@ -1,4 +1,4 @@
-name: Build Selene MIUI14 k3s Kernel (4.14.356 Clean + K19A + BTF Fix)
+name: Build Selene MIUI14 k3s Kernel (4.14.356 + BTF EINVAL + K19A)
 
 on:
   workflow_dispatch:
@@ -42,13 +42,26 @@ jobs:
         run: |
           git clone --depth=1 -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Patch K19A panel, mtk_events, bpf_verifier_vlog NULL fix & Clang 11 flags
+      - name: Patch K19A timings, mtk_events, BTF->EINVAL, verifier guard & Clang 11 flags
         working-directory: kernel
         run: |
-          # 1. Restore stock K19A timings (VFP=54, HSA/HBP/HFP=22/22/165) for 43_02_0b panel
-          curl -fsSL "https://raw.githubusercontent.com/YudhoPatrianto/android_kernel_xiaomi_selene/tiramisu/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c" \
-            -o drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c
-          grep -q "vertical_frontporch = 54" drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c
+          # 1. Patch only K19A timings (VFP=54, HSA/HBP/HFP=22/22/165) in 4.14.356's own 43_02_0b driver
+          python3 - << 'PY'
+          p = "drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c"
+          txt = open(p).read()
+          reps = [
+              ("dfps_params[1].vertical_frontporch = 46;", "dfps_params[1].vertical_frontporch = 54;"),
+              ("params->dsi.vertical_frontporch = 46;", "params->dsi.vertical_frontporch = 54;"),
+              ("params->dsi.horizontal_sync_active = 16;", "params->dsi.horizontal_sync_active = 22;"),
+              ("params->dsi.horizontal_backporch = 16;", "params->dsi.horizontal_backporch = 22;"),
+              ("params->dsi.horizontal_frontporch = 148;", "params->dsi.horizontal_frontporch = 165;"),
+          ]
+          for old, new in reps:
+              assert old in txt, f"Pattern not found: {old}"
+              txt = txt.replace(old, new)
+          open(p, "w").write(txt)
+          print("Patched K19A timings in", p)
+          PY
 
           # 2. Fix mtk_events.h (>12 args in hps_update/perf_index_l breaking bpf_probe.h)
           python3 - << 'PY'
@@ -76,7 +89,24 @@ jobs:
           print(f"Patched BPF_EVENTS guard in {p} ({n} replacement)")
           PY
 
-          # 3. Fix btfloader kernel panic (NULL kbuf write in bpf_verifier_vlog -> vscnprintf)
+          # 3. Return -EINVAL for backported BTF syscalls (matches stock 4.14.186 so MIUI 14 bpfloader succeeds)
+          python3 - << 'PY'
+          import re
+          p = "kernel/bpf/syscall.c"
+          txt = open(p).read()
+          patched = 0
+          for case_name in ("BPF_BTF_LOAD", "BPF_BTF_GET_FD_BY_ID"):
+              pat = re.compile(rf'(case\s+{case_name}\s*:)(.*?)(break\s*;)', re.S)
+              new_txt, n = pat.subn(r'\1\n\t\terr = -EINVAL;\n\t\t\3', txt, count=1)
+              if n:
+                  txt = new_txt
+                  patched += n
+                  print(f"Patched {case_name} -> -EINVAL in {p}")
+          assert patched >= 1, "BPF_BTF_LOAD case not found in kernel/bpf/syscall.c"
+          open(p, "w").write(txt)
+          PY
+
+          # 4. Keep NULL kbuf guard in bpf_verifier_vlog as safety net
           python3 - << 'PY'
           import re
           p = "kernel/bpf/verifier.c"
@@ -97,7 +127,7 @@ jobs:
           print("Patched NULL kbuf guard in kernel/bpf/verifier.c")
           PY
 
-          # 4. Strip any -Wno-* flags unsupported by Clang 11
+          # 5. Strip any -Wno-* flags unsupported by Clang 11
           CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
           import os, re, subprocess
           clang = os.environ["CLANG_BIN"]
@@ -126,7 +156,7 @@ jobs:
               print("Stripped unsupported Clang 11 flags:", bad)
           PY
 
-          # 5. Ensure focaltech firmware stubs (if needed)
+          # 6. Ensure focaltech firmware stubs (if needed)
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
             dir=$(dirname "$cfg")
             for f in $(grep -oE '"[^"]+\.i"' "$cfg" | tr -d '"' || true); do
@@ -152,131 +182,4 @@ jobs:
 
           TEEI_HDR=$(find drivers/misc/mediatek/teei -name "teei_client_main.h" 2>/dev/null | head -n 1 || true)
           if [ -n "$TEEI_HDR" ]; then
-            TEEI_VER=$(echo "$TEEI_HDR" | sed -n 's|drivers/misc/mediatek/teei/\([^/]*\)/.*|\1|p')
-            echo "Found TEEI header: $TEEI_HDR (version=$TEEI_VER)"
-            [ -n "$TEEI_VER" ] && ./scripts/config --file out/.config --set-str CONFIG_MICROTRUST_TEE_VERSION "$TEEI_VER"
-          fi
-
-          ./scripts/config --file out/.config \
-            --enable CONFIG_IKCONFIG \
-            --enable CONFIG_IKCONFIG_PROC \
-            --enable CONFIG_MTK_MT6382_BDG \
-            --enable CONFIG_TOUCHSCREEN_NT36672C \
-            --enable CONFIG_SYSVIPC \
-            --enable CONFIG_NAMESPACES \
-            --enable CONFIG_UTS_NS \
-            --enable CONFIG_IPC_NS \
-            --enable CONFIG_PID_NS \
-            --enable CONFIG_NET_NS \
-            --enable CONFIG_POSIX_MQUEUE \
-            --enable CONFIG_CGROUPS \
-            --enable CONFIG_CGROUP_PIDS \
-            --enable CONFIG_CGROUP_DEVICE \
-            --enable CONFIG_CGROUP_CPUACCT \
-            --enable CONFIG_CGROUP_FREEZER \
-            --enable CONFIG_CGROUP_SCHED \
-            --enable CONFIG_CPUSETS \
-            --enable CONFIG_MEMCG \
-            --enable CONFIG_CFS_BANDWIDTH \
-            --enable CONFIG_BRIDGE \
-            --enable CONFIG_NETFILTER_ADVANCED \
-            --enable CONFIG_BRIDGE_NETFILTER \
-            --enable CONFIG_VETH \
-            --enable CONFIG_VXLAN \
-            --enable CONFIG_OVERLAY_FS \
-            --enable CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
-            --enable CONFIG_NETFILTER_XT_MATCH_MULTIPORT \
-            --enable CONFIG_NETFILTER_XT_MATCH_COMMENT \
-            --enable CONFIG_NETFILTER_XT_MATCH_STATISTIC \
-            --enable CONFIG_IP_VS \
-            --enable CONFIG_IP_VS_NFCT \
-            --enable CONFIG_IP_VS_PROTO_TCP \
-            --enable CONFIG_IP_VS_PROTO_UDP \
-            --enable CONFIG_IP_VS_RR \
-            --enable CONFIG_NETFILTER_XT_MATCH_IPVS \
-            --disable CONFIG_LOCALVERSION_AUTO \
-            --set-str CONFIG_LOCALVERSION "-perf-g245c86442170" \
-            --disable CONFIG_LTO_CLANG \
-            --disable CONFIG_THINLTO \
-            --disable CONFIG_TRIM_UNUSED_KSYMS
-
-          make O=out CC=clang olddefconfig
-
-          for opt in \
-            CONFIG_SYSVIPC CONFIG_IPC_NS CONFIG_POSIX_MQUEUE \
-            CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER \
-            CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
-            CONFIG_NETFILTER_XT_MATCH_MULTIPORT CONFIG_NETFILTER_XT_MATCH_IPVS \
-            CONFIG_MTK_MT6382_BDG CONFIG_TOUCHSCREEN_NT36672C; do
-            grep -qx "${opt}=y" out/.config || { echo "FAILED TO ENABLE: ${opt}=y"; exit 1; }
-          done
-          echo "ALL K3S + DISPLAY CONFIGS VERIFIED (=y)"
-
-      - name: Compile Kernel (Image.gz with ccache)
-        working-directory: kernel
-        run: |
-          export CCACHE_DIR="${{ github.workspace }}/.ccache"
-          export CCACHE_BASEDIR="${{ github.workspace }}"
-          export CCACHE_NOHASHDIR=true
-          export CCACHE_COMPILERCHECK=content
-          ccache -M 2G
-
-          mkdir -p "${{ github.workspace }}/ccache-bin"
-          cat << EOF > "${{ github.workspace }}/ccache-bin/clang"
-          #!/bin/sh
-          exec /usr/bin/ccache "${{ github.workspace }}/clang/bin/clang" "\$@"
-          EOF
-          chmod +x "${{ github.workspace }}/ccache-bin/clang"
-
-          export PATH="${{ github.workspace }}/ccache-bin:${{ github.workspace }}/clang/bin:$PATH"
-          export ARCH=arm64
-          export SUBARCH=arm64
-          for t in arm-linux-gnu arm-linux-androideabi; do
-            ln -sf /usr/bin/arm-linux-gnueabi-ld "${{ github.workspace }}/clang/bin/${t}-ld"
-            ln -sf /usr/bin/arm-linux-gnueabi-ld.bfd "${{ github.workspace }}/clang/bin/${t}-ld.bfd"
-          done
-
-          MAKE_ARGS=(
-            O=out
-            CC=clang
-            LD=ld.lld
-            LD_COMPAT=ld.lld
-            AR=llvm-ar
-            NM=llvm-nm
-            OBJCOPY=llvm-objcopy
-            OBJDUMP=llvm-objdump
-            STRIP=llvm-strip
-            CLANG_TRIPLE=aarch64-linux-gnu-
-            CLANG_TRIPLE_ARM32=arm-linux-gnueabi-
-            CROSS_COMPILE=aarch64-linux-gnu-
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
-            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
-          )
-
-          make -j$(nproc) "${MAKE_ARGS[@]}" prepare
-          make "${MAKE_ARGS[@]}" kernel/bpf/verifier.o kernel/trace/trace.o
-          make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
-          ccache -s
-
-      - name: Save ccache (even on failure)
-        if: always()
-        continue-on-error: true
-        uses: actions/cache/save@v4
-        with:
-          path: .ccache
-          key: ccache-k23-${{ github.run_id }}
-
-      - name: Package AnyKernel3 Zip (Image.gz only)
-        run: |
-          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git ak3
-          cp kernel/out/arch/arm64/boot/Image.gz ak3/
-          sed -i 's/do\.devicecheck=1/do.devicecheck=0/g' ak3/anykernel.sh
-          sed -i 's|/dev/block/platform/omap/omap_hsmmc.0/by-name/boot|/dev/block/by-name/boot|g' ak3/anykernel.sh
-          sed -i 's/\(is_slot_device\|IS_SLOT_DEVICE\)=0/\1=1/g' ak3/anykernel.sh
-          cd ak3 && zip -r9 ../selene-k3s-4.14.356-clean.zip * -x .git README.md *placeholder
-
-      - name: Upload Kernel Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: selene-k3s-4.14.356-clean
-          path: selene-k3s-4.14.356-clean.zip
+            TEEI_VER=$(echo "$TEEI_
