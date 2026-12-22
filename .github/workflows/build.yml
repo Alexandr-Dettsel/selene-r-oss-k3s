@@ -1,4 +1,4 @@
-name: Build Selene MIUI14 k3s Kernel (4.14.356)
+name: Build Selene MIUI14 k3s Kernel (Tiramisu 4.14.324)
 
 on:
   workflow_dispatch:
@@ -22,131 +22,13 @@ jobs:
           mkdir -p clang
           curl -sL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz" | tar -xz -C clang
 
-      - name: Clone xiaomi-selene (lineage-23.0)
+      - name: Clone YudhoPatrianto selene (tiramisu 4.14.324)
         run: |
-          git clone --depth=1 -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
+          git clone --depth=1 -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git kernel
 
-      - name: Patch BPF/BTF, disable uname spoof, add BPF_DBG
+      - name: Ensure focaltech firmware stubs (if needed)
         working-directory: kernel
         run: |
-          python3 - << 'PY'
-          import os, re
-
-          # 1. Disable uname spoof in kernel/sys.c
-          p = "kernel/sys.c"
-          s = open(p).read()
-          s, n = re.subn(r'strcpy\s*\(\s*tmp\.release\s*,\s*"5\.4\.186"\s*\)\s*;', '/* spoof disabled */', s)
-          assert n >= 1, "uname spoof not found in kernel/sys.c"
-          open(p, "w").write(s)
-          print(f"Disabled uname spoof in {p} ({n})")
-
-          # 2. Disable BTF load/lookup + add kernel-side BPF_DBG in kernel/bpf/syscall.c
-          p = "kernel/bpf/syscall.c"
-          s = open(p).read()
-          s, n1 = re.subn(r'\breturn\s+btf_new_fd\s*\(\s*attr\s*\)\s*;', 'return -EINVAL;', s, count=1)
-          s, n2 = re.subn(r'\breturn\s+btf_get_fd_by_id\s*\(\s*attr->btf_id\s*\)\s*;', 'return -EINVAL;', s, count=1)
-          assert n1 == 1 and n2 == 1, f"BTF patch failed: n1={n1} n2={n2}"
-
-          dbg = """
-          \tif (err < 0 && (!strncmp(current->comm, "netbpfload", 10) ||
-          \t\t\t!strncmp(current->comm, "bpfloader", 9))) {
-          \t\tif (cmd == BPF_MAP_CREATE)
-          \t\t\tpr_err("BPF_DBG: %s MAP_CREATE err=%d type=%u k=%u v=%u max=%u fl=0x%x btf=%u name=%.15s\\n",
-          \t\t\t       current->comm, err, attr.map_type, attr.key_size,
-          \t\t\t       attr.value_size, attr.max_entries, attr.map_flags,
-          \t\t\t       attr.btf_fd, attr.map_name);
-          \t\telse if (cmd == BPF_PROG_LOAD)
-          \t\t\tpr_err("BPF_DBG: %s PROG_LOAD err=%d type=%u insns=%u fl=0x%x\\n",
-          \t\t\t       current->comm, err, attr.prog_type, attr.insn_cnt,
-          \t\t\t       attr.prog_flags);
-          \t\telse
-          \t\t\tpr_err("BPF_DBG: %s cmd=%d size=%u err=%d\\n",
-          \t\t\t       current->comm, cmd, size, err);
-          \t}
-
-          \treturn err;"""
-          s, n3 = re.subn(
-              r'(default:\s*\n\s*err\s*=\s*-EINVAL;\s*\n\s*break;\s*\n\s*\}\s*\n)\s*return\s+err;',
-              lambda m: m.group(1) + dbg,
-              s,
-              count=1,
-          )
-
-          assert n3 == 1, "Failed to inject BPF_DBG in syscall.c"
-          open(p, "w").write(s)
-          print(f"Patched BTF + BPF_DBG in {p}")
-
-          # 3. Guard bpf_verifier_vlog + match stock 4.14.186 in check_return_code
-          p = "kernel/bpf/verifier.c"
-          s = open(p).read()
-          old = "n = min(log->len_total - log->len_used - 1, n);"
-          rep = (
-              'if (!strncmp(current->comm, "netbpfload", 10))\n'
-              '\t\tpr_err("BPF_VLOG: %s", log->kbuf);\n'
-              '\tif (!log->ubuf || log->len_total <= log->len_used + 1)\n'
-              '\t\treturn;\n'
-              '\t' + old
-          )
-          assert old in s, "bpf_verifier_vlog target not found"
-          s = s.replace(old, rep, 1)
-
-          m_rc = re.search(r'(?:static\s+)?int\s+check_return_code\s*\([^)]*\)\s*\{', s)
-          assert m_rc, "check_return_code not found in verifier.c"
-          rc_start = m_rc.start()
-          rc_end = s.find("\n}", rc_start)
-          assert rc_end != -1, "end of check_return_code not found"
-          rc_body = s[rc_start:rc_end + 2]
-          rc_body_new, n_rc = re.subn(r'if\s*\(\s*!tnum_in\s*\(', 'if (0 && !tnum_in(', rc_body)
-          assert n_rc >= 1, f"tnum_in not found in check_return_code:\n{rc_body}"
-          s = s[:rc_start] + rc_body_new + s[rc_end + 2:]
-          open(p, "w").write(s)
-          print(f"Patched check_return_code ({n_rc}) and bpf_verifier_vlog in {p}")
-
-          # 4. mtk_events.h BPF guard
-          p2 = "include/trace/events/mtk_events.h"
-          if os.path.exists("include/trace/bpf_probe.h") and os.path.exists(p2):
-              txt = open(p2).read()
-              replacement = (
-                  "#ifdef CREATE_TRACE_POINTS\n"
-                  "#ifdef CONFIG_BPF_EVENTS\n"
-                  "#undef CONFIG_BPF_EVENTS\n"
-                  "#define __MTK_RESTORE_BPF_EVENTS\n"
-                  "#endif\n"
-                  "#include <trace/define_trace.h>\n"
-                  "#ifdef __MTK_RESTORE_BPF_EVENTS\n"
-                  "#define CONFIG_BPF_EVENTS 1\n"
-                  "#undef __MTK_RESTORE_BPF_EVENTS\n"
-                  "#endif\n"
-                  "#endif"
-              )
-              new_txt, n = re.subn(
-                  r'^[ \t]*#[ \t]*include[ \t]*<trace/define_trace\.h>.*$',
-                  replacement,
-                  txt,
-                  flags=re.M,
-              )
-              if n == 1:
-                  open(p2, "w").write(new_txt)
-                  print("Patched mtk_events.h BPF guard")
-
-          # 5. Restore stock DSI timings and PLL_CLOCK for dsi_panel_k19a_43_02_0b_dsc_vdo
-          lp = "drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c"
-          ls = open(lp).read()
-          repls = [
-              ("dfps_params[1].vertical_frontporch = 46;", "dfps_params[1].vertical_frontporch = 54;"),
-              ("params->dsi.vertical_frontporch = 46;", "params->dsi.vertical_frontporch = 54;"),
-              ("params->dsi.horizontal_sync_active = 16;", "params->dsi.horizontal_sync_active = 22;"),
-              ("params->dsi.horizontal_backporch = 16;", "params->dsi.horizontal_backporch = 22;"),
-              ("params->dsi.horizontal_frontporch = 148;", "params->dsi.horizontal_frontporch = 165;"),
-              ("params->dsi.PLL_CLOCK = 360;", "params->dsi.PLL_CLOCK = 380;"),
-          ]
-          for old_l, new_l in repls:
-              assert old_l in ls, f"Missing in {lp}: {old_l}"
-              ls = ls.replace(old_l, new_l, 1)
-          open(lp, "w").write(ls)
-          print(f"Restored stock DSI timings & PLL_CLOCK=380 in {lp}")
-          PY
-
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
             dir=$(dirname "$cfg")
             for f in $(grep -oE '"[^"]+\.i"' "$cfg" | tr -d '"' || true); do
@@ -252,10 +134,10 @@ jobs:
           sed -i 's/do\.devicecheck=1/do.devicecheck=0/g' ak3/anykernel.sh
           sed -i 's|/dev/block/platform/omap/omap_hsmmc.0/by-name/boot|/dev/block/by-name/boot|g' ak3/anykernel.sh
           sed -i 's/\(is_slot_device\|IS_SLOT_DEVICE\)=0/\1=1/g' ak3/anykernel.sh
-          cd ak3 && zip -r9 ../selene-k3s-kernel.zip * -x .git README.md *placeholder
+          cd ak3 && zip -r9 ../selene-k3s-tiramisu.zip * -x .git README.md *placeholder
 
       - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: selene-k3s-kernel
-          path: selene-k3s-kernel.zip
+          name: selene-k3s-tiramisu
+          path: selene-k3s-tiramisu.zip
