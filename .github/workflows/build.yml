@@ -52,6 +52,8 @@ jobs:
 
           chmod +x scripts/config
           ./scripts/config --file out/.config \
+            --set-str CONFIG_CUSTOM_KERNEL_LCM "dsi_panel_k19a_36_02_0a_dsc_vdo dsi_panel_k19a_43_02_0b_dsc_vdo" \
+            --enable CONFIG_TOUCHSCREEN_NT36672C \
             --enable CONFIG_SYSVIPC \
             --enable CONFIG_NAMESPACES \
             --enable CONFIG_UTS_NS \
@@ -96,10 +98,11 @@ jobs:
             CONFIG_SYSVIPC CONFIG_IPC_NS CONFIG_POSIX_MQUEUE \
             CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER \
             CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
-            CONFIG_NETFILTER_XT_MATCH_MULTIPORT CONFIG_NETFILTER_XT_MATCH_IPVS; do
+            CONFIG_NETFILTER_XT_MATCH_MULTIPORT CONFIG_NETFILTER_XT_MATCH_IPVS \
+            CONFIG_TOUCHSCREEN_NT36672C CONFIG_MTK_MT6382_BDG; do
             grep -qx "${opt}=y" out/.config || { echo "FAILED TO ENABLE: ${opt}=y"; exit 1; }
           done
-          echo "ALL K3S CONFIGS VERIFIED (=y)"
+          echo "ALL K3S + DISPLAY CONFIGS VERIFIED (=y)"
 
       - name: Compile Kernel (Image.gz)
         working-directory: kernel
