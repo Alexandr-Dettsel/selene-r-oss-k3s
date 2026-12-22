@@ -1,4 +1,4 @@
-name: Build Selene MIUI14 k3s Kernel (4.14.356 + K19A + BTF Fix)
+name: Build Selene MIUI14 k3s Kernel (4.14.356 Clean + K19A + BTF Fix)
 
 on:
   workflow_dispatch:
@@ -42,7 +42,7 @@ jobs:
         run: |
           git clone --depth=1 -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Patch K19A panel, CMDQ BDG, mtk_events, bpf_verifier_vlog NULL fix & Clang 11 flags
+      - name: Patch K19A panel, mtk_events, bpf_verifier_vlog NULL fix & Clang 11 flags
         working-directory: kernel
         run: |
           # 1. Restore stock K19A timings (VFP=54, HSA/HBP/HFP=22/22/165) for 43_02_0b panel
@@ -50,20 +50,7 @@ jobs:
             -o drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c
           grep -q "vertical_frontporch = 54" drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c
 
-          # 2. Restore HQ-145948 CMDQ_THR_MAX_COUNT IRQ mask guard in cmdq-bdg-mailbox.c
-          python3 - << 'PY'
-          import os
-          p = "drivers/misc/mediatek/cmdq/bridge/cmdq-bdg-mailbox.c"
-          h = "drivers/misc/mediatek/cmdq/bridge/cmdq-bdg.h"
-          txt = open(p).read()
-          htxt = open(h).read() if os.path.exists(h) else ""
-          if "CMDQ_THR_MAX_COUNT" in (txt + htxt) and "for_each_clear_bit(bit, &irq, 32)" in txt:
-              txt = txt.replace("for_each_clear_bit(bit, &irq, 32)", "for_each_clear_bit(bit, &irq, CMDQ_THR_MAX_COUNT)")
-              open(p, "w").write(txt)
-              print("Patched CMDQ_THR_MAX_COUNT in", p)
-          PY
-
-          # 3. Fix mtk_events.h (>12 args in hps_update/perf_index_l breaking bpf_probe.h)
+          # 2. Fix mtk_events.h (>12 args in hps_update/perf_index_l breaking bpf_probe.h)
           python3 - << 'PY'
           import re
           p = "include/trace/events/mtk_events.h"
@@ -89,15 +76,9 @@ jobs:
           print(f"Patched BPF_EVENTS guard in {p} ({n} replacement)")
           PY
 
-          # 4. Fix btfloader kernel panic (NULL kbuf write in bpf_verifier_vlog -> vscnprintf)
+          # 3. Fix btfloader kernel panic (NULL kbuf write in bpf_verifier_vlog -> vscnprintf)
           python3 - << 'PY'
           import re
-          hdr = open("include/linux/bpf_verifier.h").read()
-          hs = hdr.find("struct bpf_verifier_log {")
-          if hs != -1:
-              print("=== struct bpf_verifier_log ===")
-              print(hdr[hs:hdr.find("};", hs) + 2])
-
           p = "kernel/bpf/verifier.c"
           txt = open(p).read()
           start = txt.find("void bpf_verifier_vlog(")
@@ -105,9 +86,6 @@ jobs:
           end = txt.find("\n}", start)
           assert end != -1, "end of bpf_verifier_vlog not found"
           body = txt[start:end + 2]
-          print("=== bpf_verifier_vlog BEFORE ===")
-          print(body)
-
           new_body, n = re.subn(
               r'(\n)([ \t]*[^\n]*vscnprintf\s*\()',
               r'\1\tif (!log || !(unsigned long)(log->kbuf) || !fmt)\n\t\treturn;\n\2',
@@ -119,7 +97,7 @@ jobs:
           print("Patched NULL kbuf guard in kernel/bpf/verifier.c")
           PY
 
-          # 5. Strip any -Wno-* flags unsupported by Clang 11
+          # 4. Strip any -Wno-* flags unsupported by Clang 11
           CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
           import os, re, subprocess
           clang = os.environ["CLANG_BIN"]
@@ -148,7 +126,7 @@ jobs:
               print("Stripped unsupported Clang 11 flags:", bad)
           PY
 
-          # 6. Ensure focaltech firmware stubs (if needed)
+          # 5. Ensure focaltech firmware stubs (if needed)
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
             dir=$(dirname "$cfg")
             for f in $(grep -oE '"[^"]+\.i"' "$cfg" | tr -d '"' || true); do
@@ -182,9 +160,6 @@ jobs:
           ./scripts/config --file out/.config \
             --enable CONFIG_IKCONFIG \
             --enable CONFIG_IKCONFIG_PROC \
-            --enable CONFIG_LM3697_SUPPORT \
-            --enable CONFIG_KTD3136_SUPPORT \
-            --enable CONFIG_MFD_TI_LMU \
             --enable CONFIG_MTK_MT6382_BDG \
             --enable CONFIG_TOUCHSCREEN_NT36672C \
             --enable CONFIG_SYSVIPC \
@@ -232,10 +207,10 @@ jobs:
             CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER \
             CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
             CONFIG_NETFILTER_XT_MATCH_MULTIPORT CONFIG_NETFILTER_XT_MATCH_IPVS \
-            CONFIG_LM3697_SUPPORT CONFIG_MTK_MT6382_BDG CONFIG_TOUCHSCREEN_NT36672C; do
+            CONFIG_MTK_MT6382_BDG CONFIG_TOUCHSCREEN_NT36672C; do
             grep -qx "${opt}=y" out/.config || { echo "FAILED TO ENABLE: ${opt}=y"; exit 1; }
           done
-          echo "ALL K3S + K19A DISPLAY CONFIGS VERIFIED (=y)"
+          echo "ALL K3S + DISPLAY CONFIGS VERIFIED (=y)"
 
       - name: Compile Kernel (Image.gz with ccache)
         working-directory: kernel
@@ -278,11 +253,8 @@ jobs:
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
           )
 
-          # Fast smoke test of patched verifier.o & trace.o before full cached compile
           make -j$(nproc) "${MAKE_ARGS[@]}" prepare
           make "${MAKE_ARGS[@]}" kernel/bpf/verifier.o kernel/trace/trace.o
-
-          # Full kernel build (reuses ccache-k23)
           make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
           ccache -s
 
@@ -301,10 +273,10 @@ jobs:
           sed -i 's/do\.devicecheck=1/do.devicecheck=0/g' ak3/anykernel.sh
           sed -i 's|/dev/block/platform/omap/omap_hsmmc.0/by-name/boot|/dev/block/by-name/boot|g' ak3/anykernel.sh
           sed -i 's/\(is_slot_device\|IS_SLOT_DEVICE\)=0/\1=1/g' ak3/anykernel.sh
-          cd ak3 && zip -r9 ../selene-k3s-4.14.356-k19a.zip * -x .git README.md *placeholder
+          cd ak3 && zip -r9 ../selene-k3s-4.14.356-clean.zip * -x .git README.md *placeholder
 
       - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: selene-k3s-4.14.356-k19a
-          path: selene-k3s-4.14.356-k19a.zip
+          name: selene-k3s-4.14.356-clean
+          path: selene-k3s-4.14.356-clean.zip
