@@ -22,7 +22,6 @@ jobs:
         with:
           path: clang
           key: aosp-clang-r383902
-          save-always: true
 
       - name: Download AOSP Clang 11 (if not cached)
         run: |
@@ -43,7 +42,7 @@ jobs:
         run: |
           git clone --depth=1 -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Patch K19A panel timings, CMDQ BDG IRQ mask & Clang 11 flags
+      - name: Patch K19A panel, CMDQ BDG, mtk_events BPF guard & Clang 11 flags
         working-directory: kernel
         run: |
           # 1. Restore stock K19A timings (VFP=54, HSA/HBP/HFP=22/22/165) for 43_02_0b panel
@@ -51,20 +50,44 @@ jobs:
             -o drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c
           grep -q "vertical_frontporch = 54" drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c
 
-          # 2. Restore HQ-145948 CMDQ_THR_MAX_COUNT IRQ mask guard in cmdq-bdg-mailbox.c (if macro exists)
+          # 2. Restore HQ-145948 CMDQ_THR_MAX_COUNT IRQ mask guard in cmdq-bdg-mailbox.c
           python3 - << 'PY'
+          import os
           p = "drivers/misc/mediatek/cmdq/bridge/cmdq-bdg-mailbox.c"
           h = "drivers/misc/mediatek/cmdq/bridge/cmdq-bdg.h"
           txt = open(p).read()
-          htxt = open(h).read() if __import__("os").path.exists(h) else ""
+          htxt = open(h).read() if os.path.exists(h) else ""
           if "CMDQ_THR_MAX_COUNT" in (txt + htxt) and "for_each_clear_bit(bit, &irq, 32)" in txt:
               txt = txt.replace("for_each_clear_bit(bit, &irq, 32)", "for_each_clear_bit(bit, &irq, CMDQ_THR_MAX_COUNT)")
               open(p, "w").write(txt)
               print("Patched CMDQ_THR_MAX_COUNT in", p)
           PY
 
-          # 3. Log mt6382_connected context (no extra inspect run needed)
-          grep -n -C 8 "mt6382_connected = -1" drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c || true
+          # 3. Fix mtk_events.h (>12 args in hps_update/perf_index_l breaking bpf_probe.h)
+          python3 - << 'PY'
+          import re
+          p = "include/trace/events/mtk_events.h"
+          txt = open(p).read()
+          replacement = "\n".join([
+              "#ifdef CREATE_TRACE_POINTS",
+              "#ifdef CONFIG_BPF_EVENTS",
+              "#undef CONFIG_BPF_EVENTS",
+              "#define _MTK_EVENTS_RESTORE_BPF_EVENTS",
+              "#endif",
+              "#include <trace/define_trace.h>",
+              "#ifdef _MTK_EVENTS_RESTORE_BPF_EVENTS",
+              "#define CONFIG_BPF_EVENTS 1",
+              "#undef _MTK_EVENTS_RESTORE_BPF_EVENTS",
+              "#endif",
+              "#else",
+              "#include <trace/define_trace.h>",
+              "#endif",
+          ])
+          new_txt, n = re.subn(r'^\s*#\s*include\s*[<"]trace/define_trace\.h[>"].*$', replacement, txt, flags=re.M)
+          assert n >= 1, "define_trace.h include not found in mtk_events.h"
+          open(p, "w").write(new_txt)
+          print(f"Patched BPF_EVENTS guard in {p} ({n} replacement)")
+          PY
 
           # 4. Strip any -Wno-* flags unsupported by Clang 11
           CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
@@ -225,13 +248,11 @@ jobs:
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
           )
 
-          # Fast smoke test of patched display/bridge files first
+          # Fast smoke test of kernel/trace/trace.o before full cached compile
           make -j$(nproc) "${MAKE_ARGS[@]}" prepare
-          make "${MAKE_ARGS[@]}" \
-            drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.o \
-            drivers/misc/mediatek/cmdq/bridge/cmdq-bdg-mailbox.o
+          make "${MAKE_ARGS[@]}" kernel/trace/trace.o
 
-          # Full kernel build
+          # Full kernel build (reuses 233 MB ccache-k23)
           make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
           ccache -s
 
