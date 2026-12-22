@@ -22,6 +22,7 @@ jobs:
         with:
           path: clang
           key: aosp-clang-r383902
+          save-always: true
 
       - name: Download AOSP Clang 11 (if not cached)
         run: |
@@ -42,38 +43,50 @@ jobs:
         run: |
           git clone --depth=1 -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git kernel
 
-      - name: Fix sched_avg.c, focaltech stubs & check preprocessor balance
+      - name: Fix sched_avg.c, strip unsupported Clang 11 flags & focaltech stubs
         working-directory: kernel
         run: |
           # Replace broken sched_avg.c (unterminated #ifdef CONFIG_MTK_CORE_CTL) with clean MT6768 Selene version
           curl -fsSL "https://raw.githubusercontent.com/xiaomi-selene/android_kernel_xiaomi_selene/lineage-23.0/drivers/misc/mediatek/sched/sched_avg.c" \
             -o drivers/misc/mediatek/sched/sched_avg.c
 
-          # Fast scan for any other unbalanced #if/#endif in drivers/misc/mediatek
-          python3 - << 'PY'
-          import os, re
-          bad = []
-          for root, _, files in os.walk("drivers/misc/mediatek"):
-              for fn in files:
-                  if not fn.endswith(".c"):
-                      continue
-                  path = os.path.join(root, fn)
-                  txt = open(path, errors="ignore").read()
-                  txt = re.sub(r'/\*.*?\*/', '', txt, flags=re.S)
-                  txt = re.sub(r'//.*', '', txt)
-                  depth = 0
-                  for line in txt.splitlines():
-                      s = line.lstrip()
-                      if re.match(r'#\s*if(\b|def\b|ndef\b)', s):
-                          depth += 1
-                      elif re.match(r'#\s*endif\b', s):
-                          depth -= 1
-                  if depth != 0:
-                      bad.append((path, depth))
-          if bad:
-              print("WARNING: unbalanced #if/#endif found:", bad)
-          else:
-              print("Preprocessor balance OK in drivers/misc/mediatek/*.c")
+          # Strip any hardcoded -Wno-* warning flags rejected by Clang 11 across all Makefiles/Kbuilds
+          CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
+          import os, re, subprocess
+
+          clang = os.environ["CLANG_BIN"]
+          files = []
+          flags = set()
+          for root, _, fns in os.walk("."):
+              if root.startswith("./out") or "/.git" in root:
+                  continue
+              for fn in fns:
+                  if fn in ("Makefile", "Kbuild") or fn.endswith(".mk"):
+                      p = os.path.join(root, fn)
+                      txt = open(p, errors="ignore").read()
+                      found = re.findall(r'(?<=[\s=])(-Wno-[a-zA-Z0-9_-]+)(?=\s|\\|$)', txt)
+                      if found:
+                          files.append(p)
+                          flags.update(found)
+
+          bad_flags = []
+          for fl in sorted(flags):
+              r = subprocess.run(
+                  [clang, "-Werror=unknown-warning-option", fl, "-x", "c", "-c", "/dev/null", "-o", "/dev/null"],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+              )
+              if r.returncode != 0:
+                  bad_flags.append(fl)
+
+          print("Unsupported Clang 11 warning flags:", bad_flags)
+          if bad_flags:
+              pat = re.compile(r'(?<=[\s=])(?:' + '|'.join(re.escape(f) for f in bad_flags) + r')(?=\s|\\|$)')
+              for p in files:
+                  txt = open(p, errors="ignore").read()
+                  new_txt = pat.sub('', txt)
+                  if new_txt != txt:
+                      open(p, "w").write(new_txt)
+                      print("Stripped unsupported flags in:", p)
           PY
 
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
@@ -210,11 +223,11 @@ jobs:
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
           )
 
-          # Fast 10-second smoke test of the fixed file before full compile
+          # Fast smoke test of the previously failing Type-C TCPC target
           make -j$(nproc) "${MAKE_ARGS[@]}" prepare
-          make "${MAKE_ARGS[@]}" drivers/misc/mediatek/sched/sched_avg.o
+          make "${MAKE_ARGS[@]}" drivers/misc/mediatek/typec/tcpc/tcpci_dual_role.o
 
-          # Full kernel build
+          # Full kernel build (reuses 257 MB ccache)
           make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
           ccache -s
 
