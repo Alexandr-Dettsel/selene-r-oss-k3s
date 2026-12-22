@@ -1,4 +1,4 @@
-name: Build Selene MIUI14 k3s Kernel (Tiramisu 4.14.324)
+name: Build Selene MIUI14 k3s Kernel (4.14.356 + K19A Display Fix)
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     steps:
-      - name: Checkout repo
+      - name: Checkout repo (with stock.config)
         uses: actions/checkout@v4
 
       - name: Install minimal build dependencies (~8 MB)
@@ -35,28 +35,42 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: ccache-tiramisu-${{ github.run_id }}
+          key: ccache-k23-${{ github.run_id }}
           restore-keys: |
-            ccache-tiramisu-
+            ccache-k23-
 
-      - name: Clone YudhoPatrianto selene (tiramisu 4.14.324)
+      - name: Clone xiaomi-selene (lineage-23.0 / 4.14.356)
         run: |
-          git clone --depth=1 -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git kernel
+          git clone --depth=1 -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Fix sched_avg.c, strip unsupported Clang 11 flags & focaltech stubs
+      - name: Patch K19A panel timings, CMDQ BDG IRQ mask & Clang 11 flags
         working-directory: kernel
         run: |
-          # Replace broken sched_avg.c (unterminated #ifdef CONFIG_MTK_CORE_CTL) with clean MT6768 Selene version
-          curl -fsSL "https://raw.githubusercontent.com/xiaomi-selene/android_kernel_xiaomi_selene/lineage-23.0/drivers/misc/mediatek/sched/sched_avg.c" \
-            -o drivers/misc/mediatek/sched/sched_avg.c
+          # 1. Restore stock K19A timings (VFP=54, HSA/HBP/HFP=22/22/165) for 43_02_0b panel
+          curl -fsSL "https://raw.githubusercontent.com/YudhoPatrianto/android_kernel_xiaomi_selene/tiramisu/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c" \
+            -o drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c
+          grep -q "vertical_frontporch = 54" drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c
 
-          # Strip any hardcoded -Wno-* warning flags rejected by Clang 11 across all Makefiles/Kbuilds
+          # 2. Restore HQ-145948 CMDQ_THR_MAX_COUNT IRQ mask guard in cmdq-bdg-mailbox.c (if macro exists)
+          python3 - << 'PY'
+          p = "drivers/misc/mediatek/cmdq/bridge/cmdq-bdg-mailbox.c"
+          h = "drivers/misc/mediatek/cmdq/bridge/cmdq-bdg.h"
+          txt = open(p).read()
+          htxt = open(h).read() if __import__("os").path.exists(h) else ""
+          if "CMDQ_THR_MAX_COUNT" in (txt + htxt) and "for_each_clear_bit(bit, &irq, 32)" in txt:
+              txt = txt.replace("for_each_clear_bit(bit, &irq, 32)", "for_each_clear_bit(bit, &irq, CMDQ_THR_MAX_COUNT)")
+              open(p, "w").write(txt)
+              print("Patched CMDQ_THR_MAX_COUNT in", p)
+          PY
+
+          # 3. Log mt6382_connected context (no extra inspect run needed)
+          grep -n -C 8 "mt6382_connected = -1" drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c || true
+
+          # 4. Strip any -Wno-* flags unsupported by Clang 11
           CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
           import os, re, subprocess
-
           clang = os.environ["CLANG_BIN"]
-          files = []
-          flags = set()
+          files, flags = [], set()
           for root, _, fns in os.walk("."):
               if root.startswith("./out") or "/.git" in root:
                   continue
@@ -68,27 +82,20 @@ jobs:
                       if found:
                           files.append(p)
                           flags.update(found)
-
-          bad_flags = []
-          for fl in sorted(flags):
-              r = subprocess.run(
-                  [clang, "-Werror=unknown-warning-option", fl, "-x", "c", "-c", "/dev/null", "-o", "/dev/null"],
-                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-              )
-              if r.returncode != 0:
-                  bad_flags.append(fl)
-
-          print("Unsupported Clang 11 warning flags:", bad_flags)
-          if bad_flags:
-              pat = re.compile(r'(?<=[\s=])(?:' + '|'.join(re.escape(f) for f in bad_flags) + r')(?=\s|\\|$)')
+          bad = [fl for fl in sorted(flags) if subprocess.run(
+              [clang, "-Werror=unknown-warning-option", fl, "-x", "c", "-c", "/dev/null", "-o", "/dev/null"],
+              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode != 0]
+          if bad:
+              pat = re.compile(r'(?<=[\s=])(?:' + '|'.join(re.escape(f) for f in bad) + r')(?=\s|\\|$)')
               for p in files:
                   txt = open(p, errors="ignore").read()
                   new_txt = pat.sub('', txt)
                   if new_txt != txt:
                       open(p, "w").write(new_txt)
-                      print("Stripped unsupported flags in:", p)
+              print("Stripped unsupported Clang 11 flags:", bad)
           PY
 
+          # 5. Ensure focaltech firmware stubs (if needed)
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
             dir=$(dirname "$cfg")
             for f in $(grep -oE '"[^"]+\.i"' "$cfg" | tr -d '"' || true); do
@@ -98,20 +105,17 @@ jobs:
             sed -i 's/#define FTS_AUTO_UPGRADE_EN[[:space:]]*1/#define FTS_AUTO_UPGRADE_EN 0/g' "$cfg"
           done
 
-      - name: Configure from tiramisu stock_defconfig + full k3s flags
+      - name: Configure from stock.config + full k3s flags
         working-directory: kernel
         run: |
           export PATH="${{ github.workspace }}/clang/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
 
+          test -f ../stock.config || { echo "stock.config not found in repo root!"; exit 1; }
           rm -f kernel/config_data.h kernel/config_data.gz
           mkdir -p out
-          cp arch/arm64/configs/stock_defconfig out/.config
-
-          printf '\n' >> out/.config
-          sed -i '/CONFIG_LITTLE_CPU_MASK/d; /CONFIG_BIG_CPU_MASK/d' out/.config
-          printf '\nCONFIG_LITTLE_CPU_MASK=63\nCONFIG_BIG_CPU_MASK=192\n' >> out/.config
+          cp ../stock.config out/.config
 
           chmod +x scripts/config
 
@@ -120,14 +124,15 @@ jobs:
             TEEI_VER=$(echo "$TEEI_HDR" | sed -n 's|drivers/misc/mediatek/teei/\([^/]*\)/.*|\1|p')
             echo "Found TEEI header: $TEEI_HDR (version=$TEEI_VER)"
             [ -n "$TEEI_VER" ] && ./scripts/config --file out/.config --set-str CONFIG_MICROTRUST_TEE_VERSION "$TEEI_VER"
-          else
-            echo "No teei_client_main.h found in tree, disabling CONFIG_MICROTRUST_TEE_SUPPORT"
-            ./scripts/config --file out/.config --disable CONFIG_MICROTRUST_TEE_SUPPORT
           fi
 
           ./scripts/config --file out/.config \
             --enable CONFIG_IKCONFIG \
             --enable CONFIG_IKCONFIG_PROC \
+            --enable CONFIG_LM3697_SUPPORT \
+            --enable CONFIG_KTD3136_SUPPORT \
+            --enable CONFIG_MFD_TI_LMU \
+            --enable CONFIG_MTK_MT6382_BDG \
             --enable CONFIG_TOUCHSCREEN_NT36672C \
             --enable CONFIG_SYSVIPC \
             --enable CONFIG_NAMESPACES \
@@ -169,18 +174,15 @@ jobs:
 
           make O=out CC=clang olddefconfig
 
-          grep -qx "CONFIG_LITTLE_CPU_MASK=63" out/.config || { echo "MISSING LITTLE_CPU_MASK=63"; exit 1; }
-          grep -qx "CONFIG_BIG_CPU_MASK=192" out/.config || { echo "MISSING BIG_CPU_MASK=192"; exit 1; }
-
           for opt in \
             CONFIG_SYSVIPC CONFIG_IPC_NS CONFIG_POSIX_MQUEUE \
             CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER \
             CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
             CONFIG_NETFILTER_XT_MATCH_MULTIPORT CONFIG_NETFILTER_XT_MATCH_IPVS \
-            CONFIG_TOUCHSCREEN_NT36672C CONFIG_MTK_MT6382_BDG; do
+            CONFIG_LM3697_SUPPORT CONFIG_MTK_MT6382_BDG CONFIG_TOUCHSCREEN_NT36672C; do
             grep -qx "${opt}=y" out/.config || { echo "FAILED TO ENABLE: ${opt}=y"; exit 1; }
           done
-          echo "ALL K3S + DISPLAY + CPU MASK CONFIGS VERIFIED"
+          echo "ALL K3S + K19A DISPLAY CONFIGS VERIFIED (=y)"
 
       - name: Compile Kernel (Image.gz with ccache)
         working-directory: kernel
@@ -223,11 +225,13 @@ jobs:
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
           )
 
-          # Fast smoke test of the previously failing Type-C TCPC target
+          # Fast smoke test of patched display/bridge files first
           make -j$(nproc) "${MAKE_ARGS[@]}" prepare
-          make "${MAKE_ARGS[@]}" drivers/misc/mediatek/typec/tcpc/tcpci_dual_role.o
+          make "${MAKE_ARGS[@]}" \
+            drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.o \
+            drivers/misc/mediatek/cmdq/bridge/cmdq-bdg-mailbox.o
 
-          # Full kernel build (reuses 257 MB ccache)
+          # Full kernel build
           make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
           ccache -s
 
@@ -237,7 +241,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .ccache
-          key: ccache-tiramisu-${{ github.run_id }}
+          key: ccache-k23-${{ github.run_id }}
 
       - name: Package AnyKernel3 Zip (Image.gz only)
         run: |
@@ -246,10 +250,10 @@ jobs:
           sed -i 's/do\.devicecheck=1/do.devicecheck=0/g' ak3/anykernel.sh
           sed -i 's|/dev/block/platform/omap/omap_hsmmc.0/by-name/boot|/dev/block/by-name/boot|g' ak3/anykernel.sh
           sed -i 's/\(is_slot_device\|IS_SLOT_DEVICE\)=0/\1=1/g' ak3/anykernel.sh
-          cd ak3 && zip -r9 ../selene-k3s-tiramisu.zip * -x .git README.md *placeholder
+          cd ak3 && zip -r9 ../selene-k3s-4.14.356-k19a.zip * -x .git README.md *placeholder
 
       - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: selene-k3s-tiramisu
-          path: selene-k3s-tiramisu.zip
+          name: selene-k3s-4.14.356-k19a
+          path: selene-k3s-4.14.356-k19a.zip
