@@ -50,6 +50,18 @@ jobs:
           mkdir -p out
           cp ../stock.config out/.config
 
+          sed -i '/CONFIG_LITTLE_CPU_MASK/d; /CONFIG_BIG_CPU_MASK/d' out/.config
+          for sym in CONFIG_LITTLE_CPU_MASK CONFIG_BIG_CPU_MASK; do
+            val=$(grep -h "^${sym}=" arch/arm64/configs/selene_defconfig arch/arm64/configs/stock_defconfig 2>/dev/null | head -n 1 || true)
+            if [ -n "$val" ]; then
+              echo "$val" >> out/.config
+            elif [ "$sym" = "CONFIG_LITTLE_CPU_MASK" ]; then
+              grep -rn -A 3 "config LITTLE_CPU_MASK" arch/arm64 kernel init 2>/dev/null | grep -q "hex" && echo "${sym}=0x3f" >> out/.config || echo "${sym}=63" >> out/.config
+            else
+              grep -rn -A 3 "config BIG_CPU_MASK" arch/arm64 kernel init 2>/dev/null | grep -q "hex" && echo "${sym}=0xc0" >> out/.config || echo "${sym}=192" >> out/.config
+            fi
+          done
+
           chmod +x scripts/config
           ./scripts/config --file out/.config \
             --set-str CONFIG_CUSTOM_KERNEL_LCM "dsi_panel_k19a_36_02_0a_dsc_vdo dsi_panel_k19a_43_02_0b_dsc_vdo" \
@@ -93,6 +105,7 @@ jobs:
             --disable CONFIG_TRIM_UNUSED_KSYMS
 
           make O=out CC=clang olddefconfig
+          grep -E "^CONFIG_(LITTLE|BIG)_CPU_MASK=" out/.config
 
           for opt in \
             CONFIG_SYSVIPC CONFIG_IPC_NS CONFIG_POSIX_MQUEUE \
