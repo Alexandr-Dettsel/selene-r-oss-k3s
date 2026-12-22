@@ -11,24 +11,71 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@v4
 
-      - name: Install minimal build dependencies (~7 MB)
+      - name: Install minimal build dependencies (~8 MB)
         run: |
           sudo apt-get update -o Acquire::http::Timeout=15
           sudo apt-get install -y --no-install-recommends \
-            libelf-dev binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+            ccache libelf-dev binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
 
-      - name: Download AOSP Clang 11 (r383902)
+      - name: Cache AOSP Clang 11 (r383902)
+        uses: actions/cache@v4
+        with:
+          path: clang
+          key: aosp-clang-r383902
+
+      - name: Download AOSP Clang 11 (if not cached)
         run: |
-          mkdir -p clang
-          curl -sL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz" | tar -xz -C clang
+          if [ ! -x clang/bin/clang ]; then
+            mkdir -p clang
+            curl -sL "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz" | tar -xz -C clang
+          fi
+
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-tiramisu-${{ github.run_id }}
+          restore-keys: |
+            ccache-tiramisu-
 
       - name: Clone YudhoPatrianto selene (tiramisu 4.14.324)
         run: |
           git clone --depth=1 -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git kernel
 
-      - name: Ensure focaltech firmware stubs (if needed)
+      - name: Fix sched_avg.c, focaltech stubs & check preprocessor balance
         working-directory: kernel
         run: |
+          # Replace broken sched_avg.c (unterminated #ifdef CONFIG_MTK_CORE_CTL) with clean MT6768 Selene version
+          curl -fsSL "https://raw.githubusercontent.com/xiaomi-selene/android_kernel_xiaomi_selene/lineage-23.0/drivers/misc/mediatek/sched/sched_avg.c" \
+            -o drivers/misc/mediatek/sched/sched_avg.c
+
+          # Fast scan for any other unbalanced #if/#endif in drivers/misc/mediatek
+          python3 - << 'PY'
+          import os, re
+          bad = []
+          for root, _, files in os.walk("drivers/misc/mediatek"):
+              for fn in files:
+                  if not fn.endswith(".c"):
+                      continue
+                  path = os.path.join(root, fn)
+                  txt = open(path, errors="ignore").read()
+                  txt = re.sub(r'/\*.*?\*/', '', txt, flags=re.S)
+                  txt = re.sub(r'//.*', '', txt)
+                  depth = 0
+                  for line in txt.splitlines():
+                      s = line.lstrip()
+                      if re.match(r'#\s*if(\b|def\b|ndef\b)', s):
+                          depth += 1
+                      elif re.match(r'#\s*endif\b', s):
+                          depth -= 1
+                  if depth != 0:
+                      bad.append((path, depth))
+          if bad:
+              print("WARNING: unbalanced #if/#endif found:", bad)
+          else:
+              print("Preprocessor balance OK in drivers/misc/mediatek/*.c")
+          PY
+
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
             dir=$(dirname "$cfg")
             for f in $(grep -oE '"[^"]+\.i"' "$cfg" | tr -d '"' || true); do
@@ -49,14 +96,12 @@ jobs:
           mkdir -p out
           cp arch/arm64/configs/stock_defconfig out/.config
 
-          # Ensure trailing newline before appending LITTLE/BIG CPU masks
           printf '\n' >> out/.config
           sed -i '/CONFIG_LITTLE_CPU_MASK/d; /CONFIG_BIG_CPU_MASK/d' out/.config
           printf '\nCONFIG_LITTLE_CPU_MASK=63\nCONFIG_BIG_CPU_MASK=192\n' >> out/.config
 
           chmod +x scripts/config
 
-          # Auto-match Microtrust TEEI version to actual teei_client_main.h in tree
           TEEI_HDR=$(find drivers/misc/mediatek/teei -name "teei_client_main.h" 2>/dev/null | head -n 1 || true)
           if [ -n "$TEEI_HDR" ]; then
             TEEI_VER=$(echo "$TEEI_HDR" | sed -n 's|drivers/misc/mediatek/teei/\([^/]*\)/.*|\1|p')
@@ -124,31 +169,62 @@ jobs:
           done
           echo "ALL K3S + DISPLAY + CPU MASK CONFIGS VERIFIED"
 
-      - name: Compile Kernel (Image.gz)
+      - name: Compile Kernel (Image.gz with ccache)
         working-directory: kernel
         run: |
-          export PATH="${{ github.workspace }}/clang/bin:$PATH"
+          export CCACHE_DIR="${{ github.workspace }}/.ccache"
+          export CCACHE_BASEDIR="${{ github.workspace }}"
+          export CCACHE_NOHASHDIR=true
+          export CCACHE_COMPILERCHECK=content
+          ccache -M 2G
+
+          mkdir -p "${{ github.workspace }}/ccache-bin"
+          cat << EOF > "${{ github.workspace }}/ccache-bin/clang"
+          #!/bin/sh
+          exec /usr/bin/ccache "${{ github.workspace }}/clang/bin/clang" "\$@"
+          EOF
+          chmod +x "${{ github.workspace }}/ccache-bin/clang"
+
+          export PATH="${{ github.workspace }}/ccache-bin:${{ github.workspace }}/clang/bin:$PATH"
           export ARCH=arm64
           export SUBARCH=arm64
           for t in arm-linux-gnu arm-linux-androideabi; do
             ln -sf /usr/bin/arm-linux-gnueabi-ld "${{ github.workspace }}/clang/bin/${t}-ld"
             ln -sf /usr/bin/arm-linux-gnueabi-ld.bfd "${{ github.workspace }}/clang/bin/${t}-ld.bfd"
           done
-          make -j$(nproc) O=out \
-            CC=clang \
-            LD=ld.lld \
-            LD_COMPAT=ld.lld \
-            AR=llvm-ar \
-            NM=llvm-nm \
-            OBJCOPY=llvm-objcopy \
-            OBJDUMP=llvm-objdump \
-            STRIP=llvm-strip \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CLANG_TRIPLE_ARM32=arm-linux-gnueabi- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
-            Image.gz
+
+          MAKE_ARGS=(
+            O=out
+            CC=clang
+            LD=ld.lld
+            LD_COMPAT=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            CLANG_TRIPLE=aarch64-linux-gnu-
+            CLANG_TRIPLE_ARM32=arm-linux-gnueabi-
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+          )
+
+          # Fast 10-second smoke test of the fixed file before full compile
+          make -j$(nproc) "${MAKE_ARGS[@]}" prepare
+          make "${MAKE_ARGS[@]}" drivers/misc/mediatek/sched/sched_avg.o
+
+          # Full kernel build
+          make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
+          ccache -s
+
+      - name: Save ccache (even on failure)
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-tiramisu-${{ github.run_id }}
 
       - name: Package AnyKernel3 Zip (Image.gz only)
         run: |
