@@ -1,4 +1,4 @@
-name: Inspect MT6382 & Blank
+name: Inspect BDG Corruption
 
 on:
   workflow_dispatch:
@@ -7,24 +7,26 @@ jobs:
   inspect:
     runs-on: ubuntu-22.04
     steps:
-      - name: Check mt6382_connected and mtkfb_blank in k23 vs t13
+      - name: Inspect disp_init_bdg_gce_obj and cmdq_register_device
         run: |
           git clone --depth=1 --filter=blob:none --no-checkout -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git k23
           git clone --depth=1 --filter=blob:none --no-checkout -b tiramisu https://github.com/YudhoPatrianto/android_kernel_xiaomi_selene.git t13
 
           git -C k23 checkout HEAD -- \
+            drivers/misc/mediatek/video/mt6768/dispsys/ddp_drv.c \
             drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c \
-            drivers/misc/mediatek/video/mt6768/videox/mtkfb.c \
-            drivers/misc/mediatek/video/mt6768/videox/disp_lowpower.c
+            drivers/misc/mediatek/cmdq
           git -C t13 checkout HEAD -- \
+            drivers/misc/mediatek/video/mt6768/dispsys/ddp_drv.c \
             drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c \
-            drivers/misc/mediatek/video/mt6768/videox/mtkfb.c
+            drivers/misc/mediatek/cmdq
 
-          echo "=== ddp_disp_bdg.c around mt6382_connected ==="
-          grep -n -C 12 "mt6382_connected" k23/drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c || true
+          echo "=== disp_init_bdg_gce_obj in k23 ==="
+          grep -n -A 45 "disp_init_bdg_gce_obj(" k23/drivers/misc/mediatek/video/mt6768/dispsys/ddp_drv.c || true
 
-          echo "=== mtkfb.c around line 584 ==="
-          sed -n '570,615p' k23/drivers/misc/mediatek/video/mt6768/videox/mtkfb.c
+          echo "=== DIFF ddp_drv.c (t13 -> k23) ==="
+          diff -u -B -w t13/drivers/misc/mediatek/video/mt6768/dispsys/ddp_drv.c \
+                        k23/drivers/misc/mediatek/video/mt6768/dispsys/ddp_drv.c | head -n 60 || true
 
-          echo "=== DIFF mtkfb.c (t13 -> k23) ==="
-          diff -u -B -w t13/drivers/misc/mediatek/video/mt6768/videox/mtkfb.c k23/drivers/misc/mediatek/video/mt6768/videox/mtkfb.c | head -n 60 || true
+          echo "=== DIFF cmdq (t13 -> k23) stat ==="
+          diff -rq t13/drivers/misc/mediatek/cmdq k23/drivers/misc/mediatek/cmdq || true
