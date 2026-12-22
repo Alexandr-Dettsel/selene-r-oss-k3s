@@ -1,4 +1,4 @@
-name: Build Selene MIUI14 k3s Kernel (4.14.356 + K19A Display Fix)
+name: Build Selene MIUI14 k3s Kernel (4.14.356 + K19A + BTF Fix)
 
 on:
   workflow_dispatch:
@@ -42,7 +42,7 @@ jobs:
         run: |
           git clone --depth=1 -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Patch K19A panel, CMDQ BDG, mtk_events BPF guard & Clang 11 flags
+      - name: Patch K19A panel, CMDQ BDG, mtk_events, bpf_verifier_vlog NULL fix & Clang 11 flags
         working-directory: kernel
         run: |
           # 1. Restore stock K19A timings (VFP=54, HSA/HBP/HFP=22/22/165) for 43_02_0b panel
@@ -89,7 +89,37 @@ jobs:
           print(f"Patched BPF_EVENTS guard in {p} ({n} replacement)")
           PY
 
-          # 4. Strip any -Wno-* flags unsupported by Clang 11
+          # 4. Fix btfloader kernel panic (NULL kbuf write in bpf_verifier_vlog -> vscnprintf)
+          python3 - << 'PY'
+          import re
+          hdr = open("include/linux/bpf_verifier.h").read()
+          hs = hdr.find("struct bpf_verifier_log {")
+          if hs != -1:
+              print("=== struct bpf_verifier_log ===")
+              print(hdr[hs:hdr.find("};", hs) + 2])
+
+          p = "kernel/bpf/verifier.c"
+          txt = open(p).read()
+          start = txt.find("void bpf_verifier_vlog(")
+          assert start != -1, "bpf_verifier_vlog not found"
+          end = txt.find("\n}", start)
+          assert end != -1, "end of bpf_verifier_vlog not found"
+          body = txt[start:end + 2]
+          print("=== bpf_verifier_vlog BEFORE ===")
+          print(body)
+
+          new_body, n = re.subn(
+              r'(\n)([ \t]*[^\n]*vscnprintf\s*\()',
+              r'\1\tif (!log || !(unsigned long)(log->kbuf) || !fmt)\n\t\treturn;\n\2',
+              body,
+              count=1
+          )
+          assert n == 1, "vscnprintf not found in bpf_verifier_vlog"
+          open(p, "w").write(txt[:start] + new_body + txt[end + 2:])
+          print("Patched NULL kbuf guard in kernel/bpf/verifier.c")
+          PY
+
+          # 5. Strip any -Wno-* flags unsupported by Clang 11
           CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
           import os, re, subprocess
           clang = os.environ["CLANG_BIN"]
@@ -118,7 +148,7 @@ jobs:
               print("Stripped unsupported Clang 11 flags:", bad)
           PY
 
-          # 5. Ensure focaltech firmware stubs (if needed)
+          # 6. Ensure focaltech firmware stubs (if needed)
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
             dir=$(dirname "$cfg")
             for f in $(grep -oE '"[^"]+\.i"' "$cfg" | tr -d '"' || true); do
@@ -248,11 +278,11 @@ jobs:
             CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
           )
 
-          # Fast smoke test of kernel/trace/trace.o before full cached compile
+          # Fast smoke test of patched verifier.o & trace.o before full cached compile
           make -j$(nproc) "${MAKE_ARGS[@]}" prepare
-          make "${MAKE_ARGS[@]}" kernel/trace/trace.o
+          make "${MAKE_ARGS[@]}" kernel/bpf/verifier.o kernel/trace/trace.o
 
-          # Full kernel build (reuses 233 MB ccache-k23)
+          # Full kernel build (reuses ccache-k23)
           make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
           ccache -s
 
