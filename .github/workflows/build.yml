@@ -145,7 +145,6 @@ jobs:
               ls = ls.replace(old_l, new_l, 1)
           open(lp, "w").write(ls)
           print(f"Restored stock DSI timings & PLL_CLOCK=380 in {lp}")
-
           PY
 
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
@@ -157,7 +156,7 @@ jobs:
             sed -i 's/#define FTS_AUTO_UPGRADE_EN[[:space:]]*1/#define FTS_AUTO_UPGRADE_EN 0/g' "$cfg"
           done
 
-      - name: Configure from stock.config + 6 minimal k3s flags
+      - name: Configure from stock.config + full k3s flags
         working-directory: kernel
         run: |
           export PATH="${{ github.workspace }}/clang/bin:$PATH"
@@ -165,17 +164,44 @@ jobs:
           export SUBARCH=arm64
 
           test -f ../stock.config || { echo "stock.config not found in repo root!"; exit 1; }
+          rm -f kernel/config_data.h kernel/config_data.gz
           mkdir -p out
           cp ../stock.config out/.config
 
           chmod +x scripts/config
           ./scripts/config --file out/.config \
+            --enable CONFIG_SYSVIPC \
+            --enable CONFIG_NAMESPACES \
+            --enable CONFIG_UTS_NS \
+            --enable CONFIG_IPC_NS \
+            --enable CONFIG_PID_NS \
+            --enable CONFIG_NET_NS \
+            --enable CONFIG_POSIX_MQUEUE \
+            --enable CONFIG_CGROUPS \
             --enable CONFIG_CGROUP_PIDS \
             --enable CONFIG_CGROUP_DEVICE \
+            --enable CONFIG_CGROUP_CPUACCT \
+            --enable CONFIG_CGROUP_FREEZER \
+            --enable CONFIG_CGROUP_SCHED \
+            --enable CONFIG_CPUSETS \
+            --enable CONFIG_MEMCG \
+            --enable CONFIG_CFS_BANDWIDTH \
+            --enable CONFIG_BRIDGE \
+            --enable CONFIG_NETFILTER_ADVANCED \
             --enable CONFIG_BRIDGE_NETFILTER \
+            --enable CONFIG_VETH \
             --enable CONFIG_VXLAN \
+            --enable CONFIG_OVERLAY_FS \
             --enable CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
             --enable CONFIG_NETFILTER_XT_MATCH_MULTIPORT \
+            --enable CONFIG_NETFILTER_XT_MATCH_COMMENT \
+            --enable CONFIG_NETFILTER_XT_MATCH_STATISTIC \
+            --enable CONFIG_IP_VS \
+            --enable CONFIG_IP_VS_NFCT \
+            --enable CONFIG_IP_VS_PROTO_TCP \
+            --enable CONFIG_IP_VS_PROTO_UDP \
+            --enable CONFIG_IP_VS_RR \
+            --enable CONFIG_NETFILTER_XT_MATCH_IPVS \
             --disable CONFIG_LOCALVERSION_AUTO \
             --set-str CONFIG_LOCALVERSION "-perf-g245c86442170" \
             --disable CONFIG_LTO_CLANG \
@@ -184,9 +210,14 @@ jobs:
 
           make O=out CC=clang olddefconfig
 
-          for cfg in CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE CONFIG_NETFILTER_XT_MATCH_MULTIPORT; do
-            grep -q "^${cfg}=y$" out/.config || { echo "FAILED TO ENABLE: ${cfg}"; exit 1; }
+          for opt in \
+            CONFIG_SYSVIPC CONFIG_IPC_NS CONFIG_POSIX_MQUEUE \
+            CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER \
+            CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
+            CONFIG_NETFILTER_XT_MATCH_MULTIPORT CONFIG_NETFILTER_XT_MATCH_IPVS; do
+            grep -qx "${opt}=y" out/.config || { echo "FAILED TO ENABLE: ${opt}=y"; exit 1; }
           done
+          echo "ALL K3S CONFIGS VERIFIED (=y)"
 
       - name: Compile Kernel (Image.gz)
         working-directory: kernel
