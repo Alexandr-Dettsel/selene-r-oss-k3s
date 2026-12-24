@@ -1,4 +1,4 @@
-name: Build Selene MIUI14 k3s Kernel (4.14.356 + Remove 5.4 uname hack + K19A)
+name: Build Selene MIUI14 k3s Kernel (4.14.356 + Revert 5.4 BPF + K19A)
 
 on:
   workflow_dispatch:
@@ -15,7 +15,7 @@ jobs:
         run: |
           sudo apt-get update -o Acquire::http::Timeout=15
           sudo apt-get install -y --no-install-recommends \
-            ccache libelf-dev binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+            ccache patch libelf-dev binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
 
       - name: Cache AOSP Clang 11 (r383902)
         uses: actions/cache@v4
@@ -42,10 +42,21 @@ jobs:
         run: |
           git clone --depth=1 -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Patch K19A timings, remove fake 5.4.186 uname, mtk_events, BTF->EINVAL & Clang 11 flags
+      - name: Revert 5.4 BPF backports (2319224), remove fake uname, patch K19A & Clang 11 flags
         working-directory: kernel
         run: |
-          # 1. Remove fake 5.4.186 uname hack in kernel/sys.c (breaks MIUI 14 netbpfload/netd)
+          # 1. Revert commit 2319224 (restores feaf13d pre-5.4 BPF stack for MIUI 14)
+          curl -fsSL "https://github.com/xiaomi-selene/android_kernel_xiaomi_selene/commit/2319224.patch" -o /tmp/2319224.patch
+          if ! git apply -R --whitespace=nowarn /tmp/2319224.patch; then
+            echo "git apply -R had context drift, retrying with patch -R --fuzz=3..."
+            git checkout -- .
+            git clean -fd
+            patch -p1 -R --fuzz=3 --batch -N -i /tmp/2319224.patch
+          fi
+          test -f kernel/bpf/sockmap.c && test ! -f net/core/sock_map.c
+          echo "Reverted 2319224 (pre-5.4 BPF stack restored)"
+
+          # 2. Remove fake 5.4.186 uname hack in kernel/sys.c
           python3 - << 'PY'
           import re
           p = "kernel/sys.c"
@@ -58,7 +69,7 @@ jobs:
           print("Removed fake 5.4.186 uname hack from", p)
           PY
 
-          # 2. Patch only K19A timings (VFP=54, HSA/HBP/HFP=22/22/165) in 43_02_0b driver
+          # 3. Patch K19A timings (VFP=54, HSA/HBP/HFP=22/22/165) in 43_02_0b driver
           python3 - << 'PY'
           p = "drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c"
           txt = open(p).read()
@@ -76,7 +87,7 @@ jobs:
           print("Patched K19A timings in", p)
           PY
 
-          # 3. Fix mtk_events.h (>12 args breaking bpf_probe.h)
+          # 4. Guard mtk_events.h against BPF_EVENTS if needed
           python3 - << 'PY'
           import re
           p = "include/trace/events/mtk_events.h"
@@ -102,7 +113,7 @@ jobs:
           print(f"Patched BPF_EVENTS guard in {p} ({n} replacement)")
           PY
 
-          # 4. Return -EINVAL for backported BTF syscalls (matches stock 4.14.186)
+          # 5. If BTF syscalls still exist in syscall.c, return -EINVAL (matches stock 4.14.186)
           python3 - << 'PY'
           import re
           p = "kernel/bpf/syscall.c"
@@ -115,29 +126,10 @@ jobs:
                   txt = new_txt
                   patched += n
                   print(f"Patched {case_name} -> -EINVAL in {p}")
-          assert patched >= 1, "BPF_BTF_LOAD case not found in kernel/bpf/syscall.c"
-          open(p, "w").write(txt)
-          PY
-
-          # 5. Keep NULL kbuf guard in bpf_verifier_vlog
-          python3 - << 'PY'
-          import re
-          p = "kernel/bpf/verifier.c"
-          txt = open(p).read()
-          start = txt.find("void bpf_verifier_vlog(")
-          assert start != -1, "bpf_verifier_vlog not found"
-          end = txt.find("\n}", start)
-          assert end != -1, "end of bpf_verifier_vlog not found"
-          body = txt[start:end + 2]
-          new_body, n = re.subn(
-              r'(\n)([ \t]*[^\n]*vscnprintf\s*\()',
-              r'\1\tif (!log || !(unsigned long)(log->kbuf) || !fmt)\n\t\treturn;\n\2',
-              body,
-              count=1
-          )
-          assert n == 1, "vscnprintf not found in bpf_verifier_vlog"
-          open(p, "w").write(txt[:start] + new_body + txt[end + 2:])
-          print("Patched NULL kbuf guard in kernel/bpf/verifier.c")
+          if patched:
+              open(p, "w").write(txt)
+          else:
+              print("No BTF syscall cases present in", p)
           PY
 
           # 6. Strip any -Wno-* flags unsupported by Clang 11
@@ -246,6 +238,7 @@ jobs:
           make O=out CC=clang olddefconfig
 
           for opt in \
+            CONFIG_BPF_SYSCALL CONFIG_CGROUP_BPF CONFIG_NET_CLS_BPF \
             CONFIG_SYSVIPC CONFIG_IPC_NS CONFIG_POSIX_MQUEUE \
             CONFIG_CGROUP_PIDS CONFIG_CGROUP_DEVICE CONFIG_BRIDGE_NETFILTER \
             CONFIG_VXLAN CONFIG_NETFILTER_XT_MATCH_ADDRTYPE \
@@ -253,7 +246,7 @@ jobs:
             CONFIG_MTK_MT6382_BDG CONFIG_TOUCHSCREEN_NT36672C; do
             grep -qx "${opt}=y" out/.config || { echo "FAILED TO ENABLE: ${opt}=y"; exit 1; }
           done
-          echo "ALL K3S + DISPLAY CONFIGS VERIFIED (=y)"
+          echo "ALL K3S + BPF + DISPLAY CONFIGS VERIFIED (=y)"
 
       - name: Compile Kernel (Image.gz with ccache)
         working-directory: kernel
@@ -297,7 +290,7 @@ jobs:
           )
 
           make -j$(nproc) "${MAKE_ARGS[@]}" prepare
-          make "${MAKE_ARGS[@]}" kernel/sys.o kernel/bpf/syscall.o kernel/bpf/verifier.o kernel/trace/trace.o \
+          make "${MAKE_ARGS[@]}" kernel/sys.o kernel/bpf/syscall.o kernel/bpf/verifier.o net/core/filter.o \
             drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.o
           make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
           ccache -s
@@ -317,11 +310,11 @@ jobs:
           sed -i 's/do\.devicecheck=1/do.devicecheck=0/g' ak3/anykernel.sh
           sed -i 's|/dev/block/platform/omap/omap_hsmmc.0/by-name/boot|/dev/block/by-name/boot|g' ak3/anykernel.sh
           sed -i 's/\(is_slot_device\|IS_SLOT_DEVICE\)=0/\1=1/g' ak3/anykernel.sh
-          cd ak3 && zip -r9 ../selene-k3s-4.14.356-uname-fix.zip * -x .git README.md *placeholder
+          cd ak3 && zip -r9 ../selene-k3s-4.14.356-bpf-revert.zip * -x .git README.md *placeholder
 
       - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: selene-k3s-4.14.356-uname-fix
-          path: selene-k3s-4.14.356-uname-fix.zip
+          name: selene-k3s-4.14.356-bpf-revert
+          path: selene-k3s-4.14.356-bpf-revert.zip
 # END OF WORKFLOW
