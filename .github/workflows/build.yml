@@ -176,18 +176,25 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
 
-          # 1. include/linux/tnum.h
-          p = Path("include/linux/tnum.h")
-          s = p.read_text()
-          if "tnum_arshift" not in s:
-              needle = "struct tnum tnum_rshift(struct tnum a, u8 shift);"
-              assert needle in s, "tnum_rshift declaration not found"
-              s = s.replace(needle, needle + "\nstruct tnum tnum_arshift(struct tnum a, u8 min_shift);", 1)
-              p.write_text(s)
+          verifier = next(Path(".").rglob("kernel/bpf/verifier.c"), None)
+          assert verifier is not None, "kernel/bpf/verifier.c not found anywhere under current directory"
+          root = verifier.parents[2]
+          print(f"Kernel root: {root}")
 
-          # 2. kernel/bpf/tnum.c
-          p = Path("kernel/bpf/tnum.c")
-          s = p.read_text()
+          # 1. tnum.h (in 4.14 it may live in include/linux/tnum.h or kernel/bpf/tnum.h)
+          tnum_h = next((p for p in [root / "include/linux/tnum.h", root / "kernel/bpf/tnum.h"] if p.exists()), None)
+          if tnum_h is not None:
+              s = tnum_h.read_text()
+              if "tnum_arshift" not in s:
+                  needle = "struct tnum tnum_rshift(struct tnum a, u8 shift);"
+                  assert needle in s, "tnum_rshift declaration not found"
+                  s = s.replace(needle, needle + "\nstruct tnum tnum_arshift(struct tnum a, u8 min_shift);", 1)
+                  tnum_h.write_text(s)
+
+          # 2. tnum.c
+          tnum_c = root / "kernel/bpf/tnum.c"
+          assert tnum_c.exists(), "kernel/bpf/tnum.c not found"
+          s = tnum_c.read_text()
           if "tnum_arshift(" not in s:
               needle = "struct tnum tnum_rshift(struct tnum a, u8 shift)\n{\n\treturn TNUM(a.value >> shift, a.mask >> shift);\n}"
               assert needle in s, "tnum_rshift definition not found"
@@ -198,11 +205,10 @@ jobs:
           \t\t    (u64)((s64)a.mask >> min_shift));
           }"""
               s = s.replace(needle, needle + "\n" + add, 1)
-              p.write_text(s)
+              tnum_c.write_text(s)
 
-          # 3. kernel/bpf/verifier.c
-          p = Path("kernel/bpf/verifier.c")
-          s = p.read_text()
+          # 3. verifier.c
+          s = verifier.read_text()
           if "case BPF_ARSH:" not in s:
               needle = "\tcase BPF_RSH:\n"
               assert needle in s, "case BPF_RSH not found in verifier.c"
@@ -219,10 +225,11 @@ jobs:
           \t\tbreak;
           """
               s = s.replace(needle, arsh + needle, 1)
-              p.write_text(s)
+              verifier.write_text(s)
 
           print("BPF_ARSH_PATCH_OK")
           PY
+
 
       - name: Configure from stock.config + full k3s flags
         working-directory: kernel
