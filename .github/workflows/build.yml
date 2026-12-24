@@ -48,10 +48,15 @@ jobs:
           # 1. Revert commit 2319224 (restores feaf13d pre-5.4 BPF stack for MIUI 14)
           curl -fsSL "https://github.com/xiaomi-selene/android_kernel_xiaomi_selene/commit/2319224.patch" -o /tmp/2319224.patch
           if ! git apply -R --whitespace=nowarn /tmp/2319224.patch; then
-            echo "git apply -R had context drift, retrying with patch -R --fuzz=3..."
+            echo "git apply -R failed cleanly — retrying with --fuzz=1 and checking rejects"
             git checkout -- .
             git clean -fd
-            patch -p1 -R --fuzz=3 --batch -N -i /tmp/2319224.patch
+            patch -p1 -R --fuzz=1 --batch -N -i /tmp/2319224.patch --reject-file=/tmp/2319224.rej
+            if [ -s /tmp/2319224.rej ]; then
+              echo "REJECTED HUNKS in 2319224:"
+              cat /tmp/2319224.rej
+              exit 1
+            fi
           fi
           test -f kernel/bpf/sockmap.c && test ! -f net/core/sock_map.c
           echo "Reverted 2319224 (pre-5.4 BPF stack restored)"
@@ -355,4 +360,3 @@ jobs:
         with:
           name: selene-k3s-4.14.356-bpf-revert
           path: selene-k3s-4.14.356-bpf-revert.zip
-# END OF WORKFLOW
