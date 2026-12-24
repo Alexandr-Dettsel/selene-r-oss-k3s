@@ -69,24 +69,6 @@ jobs:
           print("Removed fake 5.4.186 uname hack from", p)
           PY
 
-          # 3. Patch K19A timings (VFP=54, HSA/HBP/HFP=22/22/165) in 43_02_0b driver
-          python3 - << 'PY'
-          p = "drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c"
-          txt = open(p).read()
-          reps = [
-              ("dfps_params[1].vertical_frontporch = 46;", "dfps_params[1].vertical_frontporch = 54;"),
-              ("params->dsi.vertical_frontporch = 46;", "params->dsi.vertical_frontporch = 54;"),
-              ("params->dsi.horizontal_sync_active = 16;", "params->dsi.horizontal_sync_active = 22;"),
-              ("params->dsi.horizontal_backporch = 16;", "params->dsi.horizontal_backporch = 22;"),
-              ("params->dsi.horizontal_frontporch = 148;", "params->dsi.horizontal_frontporch = 165;"),
-          ]
-          for old, new in reps:
-              assert old in txt, f"Pattern not found: {old}"
-              txt = txt.replace(old, new)
-          open(p, "w").write(txt)
-          print("Patched K19A timings in", p)
-          PY
-
           # 4. Guard mtk_events.h against BPF_EVENTS if needed
           python3 - << 'PY'
           import re
@@ -226,59 +208,6 @@ jobs:
 
           print("BPF_ARSH_PATCH_OK")
           PY
-
-      - name: Fix MT6382 MM_CLK 405MHz for k19a_43_02_0b (ddp_disp_bdg.c)
-        working-directory: kernel
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-
-          p = Path("drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c")
-          s = p.read_text()
-
-          old_ana = """#ifdef _90HZ_
-          \treg = (3 << 24) | (1 << 16) | (1 << 8) | (1 << 0); //270M for 90Hz
-          #else
-          \treg = (3 << 24) | (2 << 16) | (1 << 8) | (1 << 0); //405M for 120Hz
-          #endif"""
-
-          new_ana = """\tif (!mtk_mm_clk)
-          \t\tmtk_panel_compare();
-          \tswitch (mtk_mm_clk) {
-          \tcase 546:
-          \t\treg = (3 << 24) | (3 << 16) | (1 << 8) | (1 << 0); //540M
-          \t\tbreak;
-          \tcase 405:
-          \t\treg = (3 << 24) | (2 << 16) | (1 << 8) | (1 << 0); //405M
-          \t\tbreak;
-          \tcase 270:
-          \t\treg = (3 << 24) | (1 << 16) | (1 << 8) | (1 << 0); //270M
-          \t\tbreak;
-          \tdefault:
-          \t\treg = (3 << 24) | (2 << 16) | (1 << 8) | (1 << 0); //405M
-          \t\tbreak;
-          \t}"""
-
-          old_mac = """#ifdef _90HZ_
-          \tDSI_OUTREG32(cmdq, DSI2_REG->DSI2_DEVICE_DDI_CLK_MGR_CFG_OS, 0x1b);
-          #else
-          \tDSI_OUTREG32(cmdq, DSI2_REG->DSI2_DEVICE_DDI_CLK_MGR_CFG_OS, 0x37);
-          #endif"""
-
-          new_mac = """\tif (!mtk_mm_clk)
-          \t\tmtk_panel_compare();
-          \tif (mtk_mm_clk == 270)
-          \t\tDSI_OUTREG32(cmdq, DSI2_REG->DSI2_DEVICE_DDI_CLK_MGR_CFG_OS, 0x1b);
-          \telse
-          \t\tDSI_OUTREG32(cmdq, DSI2_REG->DSI2_DEVICE_DDI_CLK_MGR_CFG_OS, 0x37);"""
-
-          assert old_ana in s, "ana_macro_on _90HZ_ block not found"
-          assert old_mac in s, "mipi_dsi_rx_mac_init _90HZ_ block not found"
-          s = s.replace(old_ana, new_ana, 1).replace(old_mac, new_mac, 1)
-          p.write_text(s)
-          print("MT6382_MMCLK_405M_PATCH_OK")
-          PY
-
 
       - name: Configure from stock.config + full k3s flags
         working-directory: kernel
