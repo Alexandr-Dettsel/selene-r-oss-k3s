@@ -177,17 +177,17 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
 
-          # 1. tnum.h (4.14 uses include/linux/tnum.h)
-          tnum_h = next((p for p in [Path("include/linux/tnum.h"), Path("kernel/bpf/tnum.h")] if p.exists()), None)
-          if tnum_h is not None:
-              s = tnum_h.read_text()
-              if "tnum_arshift" not in s:
-                  needle = "struct tnum tnum_rshift(struct tnum a, u8 shift);"
-                  assert needle in s, "tnum_rshift declaration not found"
-                  s = s.replace(needle, needle + "\nstruct tnum tnum_arshift(struct tnum a, u8 min_shift);", 1)
-                  tnum_h.write_text(s)
+          # 1. include/linux/tnum.h
+          tnum_h = Path("include/linux/tnum.h")
+          assert tnum_h.exists(), "include/linux/tnum.h not found"
+          s = tnum_h.read_text()
+          if "tnum_arshift" not in s:
+              needle = "struct tnum tnum_rshift(struct tnum a, u8 shift);"
+              assert needle in s, "tnum_rshift declaration not found"
+              s = s.replace(needle, needle + "\nstruct tnum tnum_arshift(struct tnum a, u8 min_shift);", 1)
+              tnum_h.write_text(s)
 
-          # 2. tnum.c
+          # 2. kernel/bpf/tnum.c
           tnum_c = Path("kernel/bpf/tnum.c")
           assert tnum_c.exists(), "kernel/bpf/tnum.c not found"
           s = tnum_c.read_text()
@@ -203,7 +203,7 @@ jobs:
               s = s.replace(needle, needle + "\n" + add, 1)
               tnum_c.write_text(s)
 
-          # 3. verifier.c
+          # 3. kernel/bpf/verifier.c
           verifier = Path("kernel/bpf/verifier.c")
           assert verifier.exists(), "kernel/bpf/verifier.c not found"
           s = verifier.read_text()
@@ -218,8 +218,7 @@ jobs:
           \t\tdst_reg->smin_value >>= umin_val;
           \t\tdst_reg->smax_value >>= umin_val;
           \t\tdst_reg->var_off = tnum_arshift(dst_reg->var_off, umin_val);
-          \t\tdst_reg->umin_value = 0;
-          \t\tdst_reg->umax_value = U64_MAX;
+          \t\t__reg_bound_offset(dst_reg);
           \t\tbreak;
           """
               s = s.replace(needle, arsh + needle, 1)
@@ -227,6 +226,7 @@ jobs:
 
           print("BPF_ARSH_PATCH_OK")
           PY
+
 
 
       - name: Configure from stock.config + full k3s flags
