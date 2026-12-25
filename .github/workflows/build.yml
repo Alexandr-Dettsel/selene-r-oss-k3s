@@ -203,7 +203,8 @@ jobs:
           \t\tdst_reg->smin_value >>= umin_val;
           \t\tdst_reg->smax_value >>= umin_val;
           \t\tdst_reg->var_off = tnum_arshift(dst_reg->var_off, umin_val);
-          \t\t__reg_bound_offset(dst_reg);
+          \t\tdst_reg->umin_value = 0;
+          \t\tdst_reg->umax_value = U64_MAX;
           \t\tbreak;
           """
               s = s.replace(needle, arsh + needle, 1)
