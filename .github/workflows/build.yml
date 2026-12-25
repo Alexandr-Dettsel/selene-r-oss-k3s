@@ -180,6 +180,147 @@ jobs:
               print("Stripped unsupported Clang 11 flags:", bad)
           PY
 
+      - name: Apply MT6382 CMDQ/BDG + CCORR0 zero-matrix fixes
+        run: |
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          # 1. ddp_disp_bdg.c: log only real negative errors from cmdq_dev_get_event()
+          p = Path("kernel/drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c")
+          assert p.exists(), "ddp_disp_bdg.c not found"
+          s = p.read_text(encoding="utf-8", errors="replace")
+          reps = [
+              ("if (bdg_dsi0_eof_gce_event == 0)", "if (bdg_dsi0_eof_gce_event < 0)"),
+              ("if (bdg_dsi0_sof_gce_event)", "if (bdg_dsi0_sof_gce_event < 0)"),
+              ("if (bdg_dsi0_te_gce_event)", "if (bdg_dsi0_te_gce_event < 0)"),
+              ("if (bdg_dsi0_done_gce_event)", "if (bdg_dsi0_done_gce_event < 0)"),
+              ("if (bdg_dsi0_target_gce_event)", "if (bdg_dsi0_target_gce_event < 0)"),
+              ("if (bdg_rdma0_sof_gce_event)", "if (bdg_rdma0_sof_gce_event < 0)"),
+              ("if (bdg_rdma0_eof_gce_event)", "if (bdg_rdma0_eof_gce_event < 0)"),
+          ]
+          for old, new in reps:
+              c = s.count(old)
+              assert c == 1, f"ddp_disp_bdg.c: expected 1 match for {old!r}, got {c}"
+              s = s.replace(old, new, 1)
+          p.write_text(s, encoding="utf-8")
+          print("PATCH1_OK ddp_disp_bdg.c")
+
+          # 2. mtk-cmdq-helper.c: kzalloc for memcpy'd dispsys device + suppress dump_stack on -ENODEV
+          p = Path("kernel/drivers/soc/mediatek/mtk-cmdq-helper.c")
+          assert p.exists(), "mtk-cmdq-helper.c not found"
+          s = p.read_text(encoding="utf-8", errors="replace")
+          old = "\tclt_base = devm_kzalloc(dev, sizeof(*clt_base), GFP_KERNEL);\n"
+          new = ("\tif (dev && dev->of_node &&\n"
+                  "\t    of_device_is_compatible(dev->of_node, \"mediatek,dispsys\"))\n"
+                  "\t\tclt_base = kzalloc(sizeof(*clt_base), GFP_KERNEL);\n"
+                  "\telse\n"
+                  "\t\tclt_base = devm_kzalloc(dev, sizeof(*clt_base), GFP_KERNEL);\n")
+          assert s.count(old) == 1, "mtk-cmdq-helper.c: devm_kzalloc anchor mismatch"
+          s = s.replace(old, new, 1)
+
+          old = ("\tif (IS_ERR(client->chan)) {\n"
+                  "\t\tcmdq_err(\"channel request fail:%ld, idx:%d\",\n"
+                  "\t\t\tPTR_ERR(client->chan), index);\n"
+                  "\t\tdump_stack();\n"
+                  "\t\tkfree(client);\n"
+                  "\t\treturn NULL;\n"
+                  "\t}\n")
+          new = ("\tif (IS_ERR(client->chan)) {\n"
+                  "\t\tlong err = PTR_ERR(client->chan);\n"
+                  "\n"
+                  "\t\tcmdq_err(\"channel request fail:%ld, idx:%d\", err, index);\n"
+                  "\t\tif (err != -ENODEV)\n"
+                  "\t\t\tdump_stack();\n"
+                  "\t\tkfree(client);\n"
+                  "\t\treturn NULL;\n"
+                  "\t}\n")
+          assert s.count(old) == 1, "mtk-cmdq-helper.c: cmdq_mbox_create anchor mismatch"
+          s = s.replace(old, new, 1)
+          p.write_text(s, encoding="utf-8")
+          print("PATCH2_OK mtk-cmdq-helper.c")
+
+          # 3. cmdq-bdg-mailbox.c: local 24-thread limit for MT6382 bridge + xlate checks
+          p = Path("kernel/drivers/misc/mediatek/cmdq/bridge/cmdq-bdg-mailbox.c")
+          assert p.exists(), "cmdq-bdg-mailbox.c not found"
+          s = p.read_text(encoding="utf-8", errors="replace")
+          assert s.count("CMDQ_THR_MAX_COUNT") == 4, "cmdq-bdg-mailbox.c: CMDQ_THR_MAX_COUNT count mismatch"
+          old = "#define CMDQ_IRQ_MASK\t\t\tGENMASK(CMDQ_THR_MAX_COUNT - 1, 0)"
+          new = ("#define CMDQ_BDG_THR_MAX_COUNT\t\t24\n"
+                  "#define CMDQ_IRQ_MASK\t\t\tGENMASK(CMDQ_BDG_THR_MAX_COUNT - 1, 0)")
+          assert s.count(old) == 1, "cmdq-bdg-mailbox.c: CMDQ_IRQ_MASK anchor mismatch"
+          s = s.replace(old, new, 1).replace("CMDQ_THR_MAX_COUNT", "CMDQ_BDG_THR_MAX_COUNT")
+          old = ("\tif (idx >= mbox->num_chans)\n"
+                  "\t\treturn ERR_PTR(-EINVAL);\n"
+                  "\n"
+                  "\tthread = mbox->chans[idx].con_priv;\n"
+                  "\tthread->chan = &mbox->chans[idx];\n")
+          new = ("\tif (idx < 0 || idx >= mbox->num_chans)\n"
+                  "\t\treturn ERR_PTR(-EINVAL);\n"
+                  "\n"
+                  "\tthread = mbox->chans[idx].con_priv;\n"
+                  "\tif (!thread)\n"
+                  "\t\treturn ERR_PTR(-EINVAL);\n"
+                  "\n"
+                  "\tthread->chan = &mbox->chans[idx];\n")
+          assert s.count(old) == 1, "cmdq-bdg-mailbox.c: xlate anchor mismatch"
+          s = s.replace(old, new, 1)
+          p.write_text(s, encoding="utf-8")
+          print("PATCH3_OK cmdq-bdg-mailbox.c")
+
+          # 4. ddp_gamma.c: force CCORR0 RELAY_MODE if coef is NULL or multiplied matrix is all zeros
+          p = Path("kernel/drivers/misc/mediatek/video/common/corr10/ddp_gamma.c")
+          assert p.exists(), "ddp_gamma.c not found"
+          s = p.read_text(encoding="utf-8", errors="replace")
+          fn_start = s.index("static int disp_ccorr_write_coef_reg(")
+          fn_end = s.index("ccorr_write_coef_unlock:", fn_start)
+          fn = s[fn_start:fn_end]
+
+          old_null = (
+              "\tif (ccorr == NULL) {\n"
+              "\t\tCCORR_DBG(\"[%d] not initialized\\n\", id);\n"
+              "\t\tret = -EFAULT;\n"
+              "\t\tgoto ccorr_write_coef_unlock;\n"
+              "\t}\n"
+          )
+          new_null = (
+              "\tif (ccorr == NULL) {\n"
+              "\t\tCCORR_ERR(\"[%d] not initialized, forcing RELAY_MODE\\n\", id);\n"
+              "\t\tDISP_REG_SET(cmdq, DISP_REG_CCORR_EN + base_offset, 1);\n"
+              "\t\tDISP_REG_MASK(cmdq, DISP_REG_CCORR_CFG + base_offset, 0x1, 0x3);\n"
+              "\t\tret = -EFAULT;\n"
+              "\t\tgoto ccorr_write_coef_unlock;\n"
+              "\t}\n"
+          )
+          assert fn.count(old_null) == 1, "ddp_gamma.c: NULL coef block not found"
+          fn = fn.replace(old_null, new_null, 1)
+
+          old_en = "\tDISP_REG_SET(cmdq, DISP_REG_CCORR_EN + base_offset, 1);\n"
+          new_en = (
+              "\tDISP_REG_SET(cmdq, DISP_REG_CCORR_EN + base_offset, 1);\n"
+              "\tif ((ccorr->coef[0][0] | ccorr->coef[1][1] | ccorr->coef[2][2]) == 0) {\n"
+              "\t\tCCORR_ERR(\"zero matrix blocked (id=%d), forcing RELAY_MODE\\n\", id);\n"
+              "\t\tcfg_val = 0x1 | (g_disp_ccorr_without_gamma << 2);\n"
+              "\t\tDISP_REG_MASK(cmdq, DISP_REG_CCORR_CFG + base_offset, cfg_val, 0x7);\n"
+              "\t\tDISP_REG_SET(cmdq, CCORR_REG(ccorr_base, 0), (1024U << 16));\n"
+              "\t\tDISP_REG_SET(cmdq, CCORR_REG(ccorr_base, 1), 0);\n"
+              "\t\tDISP_REG_SET(cmdq, CCORR_REG(ccorr_base, 2), (1024U << 16));\n"
+              "\t\tDISP_REG_SET(cmdq, CCORR_REG(ccorr_base, 3), 0);\n"
+              "\t\tDISP_REG_SET(cmdq, CCORR_REG(ccorr_base, 4), (1024U << 16));\n"
+              "\t\tgoto ccorr_write_coef_unlock;\n"
+              "\t}\n"
+          )
+          assert fn.count(old_en) == 2, f"ddp_gamma.c: expected 2 CCORR_EN lines in fn, got {fn.count(old_en)}"
+          # Replace only the second occurrence (the main write path after matrix multiply)
+          idx = fn.rindex(old_en)
+          fn = fn[:idx] + new_en + fn[idx + len(old_en):]
+
+          s = s[:fn_start] + fn + s[fn_end:]
+          p.write_text(s, encoding="utf-8")
+          print("PATCH4_OK ddp_gamma.c CCORR0 relay/zero-matrix guard")
+          PY
+
+
       - name: MT6382 CMDQ/BDG & DTS audit
         run: |
           mkdir -p build_logs
