@@ -42,24 +42,20 @@ jobs:
         run: |
           git clone --depth=1 -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Revert 5.4 BPF backports (2319224), remove fake uname, patch K19A & Clang 11 flags
+      - name: Revert 5.4 BPF backports (2319224), remove fake uname, patch BPF & Clang 11 flags
         working-directory: kernel
         run: |
-          # 1. Revert commit 2319224 (restores feaf13d pre-5.4 BPF stack for MIUI 14)
+          # 1. Strict reverse check for commit 2319224 (no blind --fuzz=3)
           curl -fsSL "https://github.com/xiaomi-selene/android_kernel_xiaomi_selene/commit/2319224.patch" -o /tmp/2319224.patch
-          if ! git apply -R --whitespace=nowarn /tmp/2319224.patch; then
-            echo "git apply -R failed cleanly — retrying with --fuzz=1 and checking rejects"
-            git checkout -- .
-            git clean -fd
-            patch -p1 -R --fuzz=1 --batch -N -i /tmp/2319224.patch --reject-file=/tmp/2319224.rej
-            if [ -s /tmp/2319224.rej ]; then
-              echo "REJECTED HUNKS in 2319224:"
-              cat /tmp/2319224.rej
-              exit 1
-            fi
+          if git apply -R --check --whitespace=nowarn /tmp/2319224.patch; then
+            git apply -R --whitespace=nowarn /tmp/2319224.patch
+            echo "Clean git apply -R succeeded for 2319224"
+          else
+            echo "Strict git apply -R failed on current lineage-23.0 HEAD:"
+            git apply -R --stat /tmp/2319224.patch || true
+            exit 1
           fi
           test -f kernel/bpf/sockmap.c && test ! -f net/core/sock_map.c
-          echo "Reverted 2319224 (pre-5.4 BPF stack restored)"
 
           # 2. Remove fake 5.4.186 uname hack in kernel/sys.c
           python3 - << 'PY'
@@ -74,7 +70,7 @@ jobs:
           print("Removed fake 5.4.186 uname hack from", p)
           PY
 
-          # 4. Guard mtk_events.h against BPF_EVENTS if needed
+          # 3. Guard mtk_events.h against BPF_EVENTS if needed
           python3 - << 'PY'
           import re
           p = "include/trace/events/mtk_events.h"
@@ -100,7 +96,7 @@ jobs:
           print(f"Patched BPF_EVENTS guard in {p} ({n} replacement)")
           PY
 
-          # 5. If BTF syscalls still exist in syscall.c, return -EINVAL (matches stock 4.14.186)
+          # 4. If BTF syscalls still exist in syscall.c, return -EINVAL (matches stock 4.14.186)
           python3 - << 'PY'
           import re
           p = "kernel/bpf/syscall.c"
@@ -119,7 +115,7 @@ jobs:
               print("No BTF syscall cases present in", p)
           PY
 
-          # 6. Strip any -Wno-* flags unsupported by Clang 11
+          # 5. Strip any -Wno-* flags unsupported by Clang 11
           CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
           import os, re, subprocess
           clang = os.environ["CLANG_BIN"]
@@ -148,7 +144,7 @@ jobs:
               print("Stripped unsupported Clang 11 flags:", bad)
           PY
 
-          # 7. Ensure focaltech firmware stubs (if needed)
+          # 6. Ensure focaltech firmware stubs (if needed)
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
             dir=$(dirname "$cfg")
             for f in $(grep -oE '"[^"]+\.i"' "$cfg" | tr -d '"' || true); do
@@ -164,7 +160,6 @@ jobs:
           python3 - <<'PY'
           from pathlib import Path
 
-          # 1. include/linux/tnum.h
           tnum_h = Path("include/linux/tnum.h")
           assert tnum_h.exists(), "include/linux/tnum.h not found"
           s = tnum_h.read_text()
@@ -174,7 +169,6 @@ jobs:
               s = s.replace(needle, needle + "\nstruct tnum tnum_arshift(struct tnum a, u8 min_shift);", 1)
               tnum_h.write_text(s)
 
-          # 2. kernel/bpf/tnum.c
           tnum_c = Path("kernel/bpf/tnum.c")
           assert tnum_c.exists(), "kernel/bpf/tnum.c not found"
           s = tnum_c.read_text()
@@ -190,7 +184,6 @@ jobs:
               s = s.replace(needle, needle + "\n" + add, 1)
               tnum_c.write_text(s)
 
-          # 3. kernel/bpf/verifier.c
           verifier = Path("kernel/bpf/verifier.c")
           assert verifier.exists(), "kernel/bpf/verifier.c not found"
           s = verifier.read_text()
