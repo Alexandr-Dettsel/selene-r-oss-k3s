@@ -145,7 +145,11 @@ jobs:
                 kernel/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
           find kernel/drivers/misc/mediatek/video/mt6768 -type f \( -name '*.c' -o -name '*.h' \) \
             -exec sed -i 's/\bcmdqBackupReadSlotext\b/cmdqBackupReadSlot/g' {} +
+          find kernel/drivers/misc/mediatek/video/mt6768 -type f \( -name '*.c' -o -name '*.h' \) \
+            -exec sed -i 's/\bcmdqBackupReadSlotext\b/cmdqBackupReadSlot/g' {} +
+          echo 'int esd_flag;' >> kernel/drivers/misc/mediatek/video/mt6768/videox/disp_recovery.c
           echo "Replaced video/mt6768 & 43_02_0b with stock selene-r-oss"
+
 
           cd kernel
           CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
