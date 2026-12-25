@@ -42,7 +42,7 @@ jobs:
         run: |
           git clone --depth=1 -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Revert 5.4 BPF backports (2319224), remove fake uname, patch BPF & Clang 11 flags
+      - name: Revert 5.4 BPF backports (2319224), remove fake uname, restore stock 43_02_0b & MT6382 timings
         working-directory: kernel
         run: |
           # 1. Revert commit 2319224 (restores pre-5.4 BPF stack; lpm_trie.c has +93 line offset -> fuzz=1, 0 rejects)
@@ -75,7 +75,36 @@ jobs:
           print("Removed fake 5.4.186 uname hack from", p)
           PY
 
-          # 3. Guard mtk_events.h against BPF_EVENTS if needed
+          # 3. Restore stock MIUI 14 MT6382 (270MHz / ratio 225) & K19A 43_02_0b timings (PLL 380, VFP 54, 22/22/165)
+          python3 - << 'PY'
+          p_bdg = "drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c"
+          txt = open(p_bdg).read()
+          for old, new in [
+              ("mtk_mm_clk = 405;", "mtk_mm_clk = 270;"),
+              ("mtk_rxtx_ratio = 232;", "mtk_rxtx_ratio = 225;"),
+          ]:
+              assert old in txt, f"Pattern not found in {p_bdg}: {old}"
+              txt = txt.replace(old, new, 1)
+          open(p_bdg, "w").write(txt)
+          print("Restored stock MT6382 270MHz / ratio 225 in", p_bdg)
+
+          p_lcm = "drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.c"
+          txt = open(p_lcm).read()
+          for old, new in [
+              ("dfps_params[1].vertical_frontporch = 46;", "dfps_params[1].vertical_frontporch = 54;"),
+              ("params->dsi.vertical_frontporch = 46;", "params->dsi.vertical_frontporch = 54;"),
+              ("params->dsi.horizontal_sync_active = 16;", "params->dsi.horizontal_sync_active = 22;"),
+              ("params->dsi.horizontal_backporch = 16;", "params->dsi.horizontal_backporch = 22;"),
+              ("params->dsi.horizontal_frontporch = 148;", "params->dsi.horizontal_frontporch = 165;"),
+              ("params->dsi.PLL_CLOCK = 360;", "params->dsi.PLL_CLOCK = 380;"),
+          ]:
+              assert old in txt, f"Pattern not found in {p_lcm}: {old}"
+              txt = txt.replace(old, new, 1)
+          open(p_lcm, "w").write(txt)
+          print("Restored stock K19A 43_02_0b timings & PLL_CLOCK=380 in", p_lcm)
+          PY
+
+          # 4. Guard mtk_events.h against BPF_EVENTS if needed
           python3 - << 'PY'
           import re
           p = "include/trace/events/mtk_events.h"
@@ -101,7 +130,7 @@ jobs:
           print(f"Patched BPF_EVENTS guard in {p} ({n} replacement)")
           PY
 
-          # 4. If BTF syscalls still exist in syscall.c, return -EINVAL (matches stock 4.14.186)
+          # 5. If BTF syscalls still exist in syscall.c, return -EINVAL (matches stock 4.14.186)
           python3 - << 'PY'
           import re
           p = "kernel/bpf/syscall.c"
@@ -120,7 +149,7 @@ jobs:
               print("No BTF syscall cases present in", p)
           PY
 
-          # 5. Strip any -Wno-* flags unsupported by Clang 11
+          # 6. Strip any -Wno-* flags unsupported by Clang 11
           CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
           import os, re, subprocess
           clang = os.environ["CLANG_BIN"]
@@ -149,7 +178,7 @@ jobs:
               print("Stripped unsupported Clang 11 flags:", bad)
           PY
 
-          # 6. Ensure focaltech firmware stubs (if needed)
+          # 7. Ensure focaltech firmware stubs (if needed)
           for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
             dir=$(dirname "$cfg")
             for f in $(grep -oE '"[^"]+\.i"' "$cfg" | tr -d '"' || true); do
@@ -333,6 +362,7 @@ jobs:
 
           make -j$(nproc) "${MAKE_ARGS[@]}" prepare
           make "${MAKE_ARGS[@]}" kernel/sys.o kernel/bpf/syscall.o kernel/bpf/verifier.o net/core/filter.o \
+            drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.o \
             drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.o
           make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
           grep -q ' tnum_arshift$' out/System.map || { echo "ERROR: tnum_arshift missing from vmlinux!"; exit 1; }
