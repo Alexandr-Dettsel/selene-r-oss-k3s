@@ -289,6 +289,7 @@ jobs:
           assert "if (bdg_dsi0_sof_gce_event < 0)" in d and "if (bdg_dsi0_sof_gce_event)" not in d.replace("if (bdg_dsi0_sof_gce_event < 0)", "")
           print("GEMINI_MT6382_PATCHES_OK")
           PY
+          mkdir -p build_logs
           grep -nE "CMDQ_BDG_THR_MAX_COUNT|CMDQ_IRQ_MASK|if \(idx < 0|if \(!thread\)" kernel/drivers/misc/mediatek/cmdq/bridge/cmdq-bdg-mailbox.c | tee build_logs/patches_applied.log
           grep -nE "mediatek,dispsys|if \(err != -ENODEV\)" kernel/drivers/soc/mediatek/mtk-cmdq-helper.c | tee -a build_logs/patches_applied.log
           grep -nE "gce_event < 0" kernel/drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c | tee -a build_logs/patches_applied.log
