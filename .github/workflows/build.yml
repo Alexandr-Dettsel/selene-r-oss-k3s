@@ -42,22 +42,7 @@ jobs:
         run: |
           git clone --depth=1 -b lineage-23.0 https://github.com/xiaomi-selene/android_kernel_xiaomi_selene.git kernel
 
-      - name: Replace video/mt6768 and LCM 43_02_0b with stock selene-r-oss
-        run: |
-          git clone --depth=1 --filter=blob:none --sparse -b selene-r-oss \
-            https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git oss_disp
-          git -C oss_disp sparse-checkout set \
-            drivers/misc/mediatek/video/mt6768 \
-            drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
-          rm -rf kernel/drivers/misc/mediatek/video/mt6768 \
-                 kernel/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
-          cp -r oss_disp/drivers/misc/mediatek/video/mt6768 \
-                kernel/drivers/misc/mediatek/video/mt6768
-          cp -r oss_disp/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo \
-                kernel/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
-          echo "Replaced display & 43_02_0b drivers with stock selene-r-oss"
-
-      - name: Revert 5.4 BPF backports (2319224), remove fake uname, patch BPF & Clang 11 flags
+      - name: Revert 5.4 BPF backports (2319224), remove fake uname, patch BPF
         working-directory: kernel
         run: |
           # 1. Revert commit 2319224 (restores pre-5.4 BPF stack; lpm_trie.c has +93 line offset -> fuzz=1, 0 rejects)
@@ -65,6 +50,8 @@ jobs:
           rm -f /tmp/2319224.rej
           if ! git apply -R --whitespace=nowarn /tmp/2319224.patch; then
             echo "git apply -R had context drift (lpm_trie.c offset), applying with patch -R --fuzz=1..."
+            git checkout -- .
+            git clean -fd
             patch -p1 -R --fuzz=1 --batch -N -i /tmp/2319224.patch --reject-file=/tmp/2319224.rej
             if [ -s /tmp/2319224.rej ]; then
               echo "REJECTED HUNKS in 2319224:"
@@ -133,7 +120,32 @@ jobs:
               print("No BTF syscall cases present in", p)
           PY
 
-          # 5. Strip any -Wno-* flags unsupported by Clang 11
+          # 5. Ensure focaltech firmware stubs (if needed)
+          for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
+            dir=$(dirname "$cfg")
+            for f in $(grep -oE '"[^"]+\.i"' "$cfg" | tr -d '"' || true); do
+              mkdir -p "$dir/$(dirname "$f")"
+              [ -f "$dir/$f" ] || echo "0x00" > "$dir/$f"
+            done
+            sed -i 's/#define FTS_AUTO_UPGRADE_EN[[:space:]]*1/#define FTS_AUTO_UPGRADE_EN 0/g' "$cfg"
+          done
+
+      - name: Replace video/mt6768 and LCM 43_02_0b with stock selene-r-oss & strip unsupported Clang 11 flags
+        run: |
+          git clone --depth=1 --filter=blob:none --sparse -b selene-r-oss \
+            https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git oss_disp
+          git -C oss_disp sparse-checkout set \
+            drivers/misc/mediatek/video/mt6768 \
+            drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
+          rm -rf kernel/drivers/misc/mediatek/video/mt6768 \
+                 kernel/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
+          cp -r oss_disp/drivers/misc/mediatek/video/mt6768 \
+                kernel/drivers/misc/mediatek/video/mt6768
+          cp -r oss_disp/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo \
+                kernel/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
+          echo "Replaced video/mt6768 & 43_02_0b with stock selene-r-oss"
+
+          cd kernel
           CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
           import os, re, subprocess
           clang = os.environ["CLANG_BIN"]
@@ -161,16 +173,6 @@ jobs:
                       open(p, "w").write(new_txt)
               print("Stripped unsupported Clang 11 flags:", bad)
           PY
-
-          # 6. Ensure focaltech firmware stubs (if needed)
-          for cfg in $(find drivers/input/touchscreen -name "focaltech_config.h" 2>/dev/null); do
-            dir=$(dirname "$cfg")
-            for f in $(grep -oE '"[^"]+\.i"' "$cfg" | tr -d '"' || true); do
-              mkdir -p "$dir/$(dirname "$f")"
-              [ -f "$dir/$f" ] || echo "0x00" > "$dir/$f"
-            done
-            sed -i 's/#define FTS_AUTO_UPGRADE_EN[[:space:]]*1/#define FTS_AUTO_UPGRADE_EN 0/g' "$cfg"
-          done
 
       - name: Fix BPF_ARSH verifier bounds (netd.o ingress_stats_4_9_t)
         working-directory: kernel
@@ -347,11 +349,14 @@ jobs:
           make -j$(nproc) "${MAKE_ARGS[@]}" prepare
           make "${MAKE_ARGS[@]}" kernel/sys.o kernel/bpf/syscall.o kernel/bpf/verifier.o net/core/filter.o \
             drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.o \
+            drivers/misc/mediatek/video/mt6768/dispsys/ddp_dsi.o \
             drivers/misc/mediatek/video/mt6768/videox/primary_display.o \
+            drivers/misc/mediatek/video/mt6768/videox/mtkfb.o \
             drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.o
           make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
           grep -q ' tnum_arshift$' out/System.map || { echo "ERROR: tnum_arshift missing from vmlinux!"; exit 1; }
-          echo "VERIFIED: tnum_arshift present in vmlinux"
+          grep -q 'mt6382_nt36672c_fhd_vdo_init' out/System.map || { echo "ERROR: stock MT6382 init missing from vmlinux!"; exit 1; }
+          echo "VERIFIED: tnum_arshift + stock MT6382 bridge present in vmlinux"
           ccache -s
 
       - name: Save ccache (even on failure)
