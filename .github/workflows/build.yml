@@ -186,6 +186,113 @@ jobs:
               print("Stripped unsupported Clang 11 flags:", bad)
           PY
 
+      - name: Apply Gemini MT6382 CMDQ/BDG fixes (kzalloc, dump_stack, BDG 24 threads, event logs)
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          # 1. ddp_disp_bdg.c: log only real negative errors from cmdq_dev_get_event()
+          p = Path("kernel/drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c")
+          assert p.exists(), "ddp_disp_bdg.c not found"
+          s = p.read_text(encoding="utf-8", errors="replace")
+          reps = [
+              ("if (bdg_dsi0_eof_gce_event == 0)", "if (bdg_dsi0_eof_gce_event < 0)"),
+              ("if (bdg_dsi0_sof_gce_event)", "if (bdg_dsi0_sof_gce_event < 0)"),
+              ("if (bdg_dsi0_te_gce_event)", "if (bdg_dsi0_te_gce_event < 0)"),
+              ("if (bdg_dsi0_done_gce_event)", "if (bdg_dsi0_done_gce_event < 0)"),
+              ("if (bdg_dsi0_target_gce_event)", "if (bdg_dsi0_target_gce_event < 0)"),
+              ("if (bdg_rdma0_sof_gce_event)", "if (bdg_rdma0_sof_gce_event < 0)"),
+              ("if (bdg_rdma0_eof_gce_event)", "if (bdg_rdma0_eof_gce_event < 0)"),
+          ]
+          for old, new in reps:
+              c = s.count(old)
+              assert c == 1, f"ddp_disp_bdg.c: expected 1 match for {old!r}, got {c}"
+              s = s.replace(old, new, 1)
+          p.write_text(s, encoding="utf-8")
+          print("PATCH1_OK ddp_disp_bdg.c event checks -> < 0")
+
+          # 2. mtk-cmdq-helper.c: avoid devres list corruption on memcpy'd dispsys device, and
+          #    do not spam dump_stack() for -ENODEV when cmdq_helper_mbox_register probes absent mboxes
+          p = Path("kernel/drivers/soc/mediatek/mtk-cmdq-helper.c")
+          assert p.exists(), "mtk-cmdq-helper.c not found"
+          s = p.read_text(encoding="utf-8", errors="replace")
+          old = "\tclt_base = devm_kzalloc(dev, sizeof(*clt_base), GFP_KERNEL);\n"
+          new = ("\tif (dev && dev->of_node &&\n"
+                 "\t    of_device_is_compatible(dev->of_node, \"mediatek,dispsys\"))\n"
+                 "\t\tclt_base = kzalloc(sizeof(*clt_base), GFP_KERNEL);\n"
+                 "\telse\n"
+                 "\t\tclt_base = devm_kzalloc(dev, sizeof(*clt_base), GFP_KERNEL);\n")
+          c = s.count(old)
+          assert c == 1, f"mtk-cmdq-helper.c: devm_kzalloc in cmdq_register_device matches={c}"
+          s = s.replace(old, new, 1)
+          old = ("\tif (IS_ERR(client->chan)) {\n"
+                 "\t\tcmdq_err(\"channel request fail:%ld, idx:%d\",\n"
+                 "\t\t\tPTR_ERR(client->chan), index);\n"
+                 "\t\tdump_stack();\n"
+                 "\t\tkfree(client);\n"
+                 "\t\treturn NULL;\n"
+                 "\t}\n")
+          new = ("\tif (IS_ERR(client->chan)) {\n"
+                 "\t\tlong err = PTR_ERR(client->chan);\n"
+                 "\n"
+                 "\t\tcmdq_err(\"channel request fail:%ld, idx:%d\", err, index);\n"
+                 "\t\tif (err != -ENODEV)\n"
+                 "\t\t\tdump_stack();\n"
+                 "\t\tkfree(client);\n"
+                 "\t\treturn NULL;\n"
+                 "\t}\n")
+          c = s.count(old)
+          assert c == 1, f"mtk-cmdq-helper.c: cmdq_mbox_create error block matches={c}"
+          s = s.replace(old, new, 1)
+          p.write_text(s, encoding="utf-8")
+          print("PATCH2_OK mtk-cmdq-helper.c kzalloc(dispsys) + dump_stack only for non-ENODEV")
+
+          # 3. cmdq-bdg-mailbox.c: local 24-thread limit for the MT6382 bridge GCE (DT uses threads 20..23)
+          #    and defensive checks in cmdq_bdg_xlate()
+          p = Path("kernel/drivers/misc/mediatek/cmdq/bridge/cmdq-bdg-mailbox.c")
+          assert p.exists(), "cmdq-bdg-mailbox.c not found"
+          s = p.read_text(encoding="utf-8", errors="replace")
+          c = s.count("CMDQ_THR_MAX_COUNT")
+          assert c == 4, f"cmdq-bdg-mailbox.c: expected 4 uses of CMDQ_THR_MAX_COUNT, got {c}"
+          old = "#define CMDQ_IRQ_MASK\t\t\tGENMASK(CMDQ_THR_MAX_COUNT - 1, 0)"
+          new = ("#define CMDQ_BDG_THR_MAX_COUNT\t\t24\n"
+                 "#define CMDQ_IRQ_MASK\t\t\tGENMASK(CMDQ_BDG_THR_MAX_COUNT - 1, 0)")
+          c = s.count(old)
+          assert c == 1, f"cmdq-bdg-mailbox.c: CMDQ_IRQ_MASK define matches={c}"
+          s = s.replace(old, new, 1)
+          s = s.replace("CMDQ_THR_MAX_COUNT", "CMDQ_BDG_THR_MAX_COUNT")
+          old = ("\tif (idx >= mbox->num_chans)\n"
+                 "\t\treturn ERR_PTR(-EINVAL);\n"
+                 "\n"
+                 "\tthread = mbox->chans[idx].con_priv;\n"
+                 "\tthread->chan = &mbox->chans[idx];\n")
+          new = ("\tif (idx < 0 || idx >= mbox->num_chans)\n"
+                 "\t\treturn ERR_PTR(-EINVAL);\n"
+                 "\n"
+                 "\tthread = mbox->chans[idx].con_priv;\n"
+                 "\tif (!thread)\n"
+                 "\t\treturn ERR_PTR(-EINVAL);\n"
+                 "\n"
+                 "\tthread->chan = &mbox->chans[idx];\n")
+          c = s.count(old)
+          assert c == 1, f"cmdq-bdg-mailbox.c: xlate block matches={c}"
+          s = s.replace(old, new, 1)
+          p.write_text(s, encoding="utf-8")
+          print("PATCH3_OK cmdq-bdg-mailbox.c CMDQ_BDG_THR_MAX_COUNT=24 + xlate bounds/null checks")
+
+          # 4. verify patched markers
+          h = Path("kernel/drivers/soc/mediatek/mtk-cmdq-helper.c").read_text(encoding="utf-8", errors="replace")
+          assert "if (err != -ENODEV)" in h and "mediatek,dispsys" in h
+          b = Path("kernel/drivers/misc/mediatek/cmdq/bridge/cmdq-bdg-mailbox.c").read_text(encoding="utf-8", errors="replace")
+          assert "CMDQ_BDG_THR_MAX_COUNT" in b and "if (!thread)" in b and "CMDQ_THR_MAX_COUNT" not in b.replace("CMDQ_BDG_THR_MAX_COUNT", "")
+          d = Path("kernel/drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c").read_text(encoding="utf-8", errors="replace")
+          assert "if (bdg_dsi0_sof_gce_event < 0)" in d and "if (bdg_dsi0_sof_gce_event)" not in d.replace("if (bdg_dsi0_sof_gce_event < 0)", "")
+          print("GEMINI_MT6382_PATCHES_OK")
+          PY
+          grep -nE "CMDQ_BDG_THR_MAX_COUNT|CMDQ_IRQ_MASK|if \(idx < 0|if \(!thread\)" kernel/drivers/misc/mediatek/cmdq/bridge/cmdq-bdg-mailbox.c | tee build_logs/patches_applied.log
+          grep -nE "mediatek,dispsys|if \(err != -ENODEV\)" kernel/drivers/soc/mediatek/mtk-cmdq-helper.c | tee -a build_logs/patches_applied.log
+          grep -nE "gce_event < 0" kernel/drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c | tee -a build_logs/patches_applied.log
+
       - name: MT6382 CMDQ/BDG & DTS audit (Gemini checks)
         run: |
           mkdir -p build_logs
