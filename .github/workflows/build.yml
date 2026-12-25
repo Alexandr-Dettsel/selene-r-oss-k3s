@@ -45,17 +45,22 @@ jobs:
       - name: Revert 5.4 BPF backports (2319224), remove fake uname, patch BPF & Clang 11 flags
         working-directory: kernel
         run: |
-          # 1. Strict reverse check for commit 2319224 (no blind --fuzz=3)
+          # 1. Revert commit 2319224 (restores pre-5.4 BPF stack; lpm_trie.c has +93 line offset -> fuzz=1, 0 rejects)
           curl -fsSL "https://github.com/xiaomi-selene/android_kernel_xiaomi_selene/commit/2319224.patch" -o /tmp/2319224.patch
-          if git apply -R --check --whitespace=nowarn /tmp/2319224.patch; then
-            git apply -R --whitespace=nowarn /tmp/2319224.patch
-            echo "Clean git apply -R succeeded for 2319224"
-          else
-            echo "Strict git apply -R failed on current lineage-23.0 HEAD:"
-            git apply -R --stat /tmp/2319224.patch || true
-            exit 1
+          rm -f /tmp/2319224.rej
+          if ! git apply -R --whitespace=nowarn /tmp/2319224.patch; then
+            echo "git apply -R had context drift (lpm_trie.c offset), applying with patch -R --fuzz=1..."
+            git checkout -- .
+            git clean -fd
+            patch -p1 -R --fuzz=1 --batch -N -i /tmp/2319224.patch --reject-file=/tmp/2319224.rej
+            if [ -s /tmp/2319224.rej ]; then
+              echo "REJECTED HUNKS in 2319224:"
+              cat /tmp/2319224.rej
+              exit 1
+            fi
           fi
           test -f kernel/bpf/sockmap.c && test ! -f net/core/sock_map.c
+          echo "Reverted 2319224 (pre-5.4 BPF stack restored, 0 rejects)"
 
           # 2. Remove fake 5.4.186 uname hack in kernel/sys.c
           python3 - << 'PY'
@@ -329,6 +334,8 @@ jobs:
           make "${MAKE_ARGS[@]}" kernel/sys.o kernel/bpf/syscall.o kernel/bpf/verifier.o net/core/filter.o \
             drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.o
           make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
+          grep -q ' tnum_arshift$' out/System.map || { echo "ERROR: tnum_arshift missing from vmlinux!"; exit 1; }
+          echo "VERIFIED: tnum_arshift present in vmlinux"
           ccache -s
 
       - name: Save ccache (even on failure)
@@ -346,10 +353,10 @@ jobs:
           sed -i 's/do\.devicecheck=1/do.devicecheck=0/g' ak3/anykernel.sh
           sed -i 's|/dev/block/platform/omap/omap_hsmmc.0/by-name/boot|/dev/block/by-name/boot|g' ak3/anykernel.sh
           sed -i 's/\(is_slot_device\|IS_SLOT_DEVICE\)=0/\1=1/g' ak3/anykernel.sh
-          cd ak3 && zip -r9 ../selene-k3s-4.14.356-bpf-revert.zip * -x .git README.md *placeholder
+          cd ak3 && zip -r9 "../selene-k3s-4.14.356-r${{ github.run_number }}.zip" * -x .git README.md *placeholder
 
       - name: Upload Kernel Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: selene-k3s-4.14.356-bpf-revert
-          path: selene-k3s-4.14.356-bpf-revert.zip
+          name: selene-k3s-4.14.356-r${{ github.run_number }}
+          path: selene-k3s-4.14.356-r${{ github.run_number }}.zip
