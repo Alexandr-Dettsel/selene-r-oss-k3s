@@ -143,6 +143,8 @@ jobs:
                 kernel/drivers/misc/mediatek/video/mt6768
           cp -r oss_disp/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo \
                 kernel/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
+          find kernel/drivers/misc/mediatek/video/mt6768 -type f \( -name '*.c' -o -name '*.h' \) \
+            -exec sed -i 's/\bcmdqBackupReadSlotext\b/cmdqBackupReadSlot/g' {} +
           echo "Replaced video/mt6768 & 43_02_0b with stock selene-r-oss"
 
           cd kernel
