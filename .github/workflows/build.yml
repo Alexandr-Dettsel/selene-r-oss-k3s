@@ -1,4 +1,4 @@
-name: Build Selene MIUI14 k3s Kernel (4.14.356 + Revert 5.4 BPF + Stock OSS Display)
+name: Build Selene MIUI14 k3s Kernel (4.14.356 + Revert 5.4 BPF + Stock OSS Display + MT6382 CMDQ Bridge)
 
 on:
   workflow_dispatch:
@@ -137,20 +137,24 @@ jobs:
           git -C oss_disp sparse-checkout set \
             drivers/misc/mediatek/video/mt6768 \
             drivers/misc/mediatek/video/common \
+            drivers/misc/mediatek/cmdq/bridge \
             drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
           rm -rf kernel/drivers/misc/mediatek/video/mt6768 \
                  kernel/drivers/misc/mediatek/video/common \
+                 kernel/drivers/misc/mediatek/cmdq/bridge \
                  kernel/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
           cp -r oss_disp/drivers/misc/mediatek/video/mt6768 \
                 kernel/drivers/misc/mediatek/video/mt6768
           cp -r oss_disp/drivers/misc/mediatek/video/common \
                 kernel/drivers/misc/mediatek/video/common
+          cp -r oss_disp/drivers/misc/mediatek/cmdq/bridge \
+                kernel/drivers/misc/mediatek/cmdq/bridge
           cp -r oss_disp/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo \
                 kernel/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
-          find kernel/drivers/misc/mediatek/video/mt6768 kernel/drivers/misc/mediatek/video/common -type f \( -name '*.c' -o -name '*.h' \) \
+          find kernel/drivers/misc/mediatek/video/mt6768 kernel/drivers/misc/mediatek/video/common kernel/drivers/misc/mediatek/cmdq/bridge -type f \( -name '*.c' -o -name '*.h' \) \
             -exec sed -i 's/\bcmdqBackupReadSlotext\b/cmdqBackupReadSlot/g' {} +
           echo 'int esd_flag;' >> kernel/drivers/misc/mediatek/video/mt6768/videox/disp_recovery.c
-          echo "Replaced video/mt6768, video/common & 43_02_0b with stock selene-r-oss"
+          echo "Replaced video/mt6768, video/common, cmdq/bridge (MT6382 55MHz SPI + CMDQ_IRQ_MASK) & 43_02_0b with stock selene-r-oss"
 
 
           cd kernel
@@ -181,6 +185,37 @@ jobs:
                       open(p, "w").write(new_txt)
               print("Stripped unsupported Clang 11 flags:", bad)
           PY
+
+      - name: MT6382 CMDQ/BDG & DTS audit (Gemini checks)
+        run: |
+          mkdir -p build_logs
+          BDG_MBOX="kernel/drivers/misc/mediatek/cmdq/bridge/cmdq-bdg-mailbox.c"
+          BDG_DISP="kernel/drivers/misc/mediatek/video/mt6768/dispsys/ddp_disp_bdg.c"
+
+          if ! grep -q "CMDQ_IRQ_MASK" "$BDG_MBOX"; then
+            python3 - "$BDG_MBOX" <<'PY'
+          import sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          txt = p.read_text(encoding="utf-8", errors="replace")
+          macro = "#define CMDQ_IRQ_MASK\t\t\tGENMASK(CMDQ_THR_MAX_COUNT - 1, 0)\n"
+          if macro not in txt and "#define SYSREG_IRQ_CTRL2" in txt:
+              txt = txt.replace("#define SYSREG_IRQ_CTRL2", macro + "\n#define SYSREG_IRQ_CTRL2", 1)
+              p.write_text(txt, encoding="utf-8")
+              print("Inserted CMDQ_IRQ_MASK into cmdq-bdg-mailbox.c")
+          PY
+          fi
+
+          {
+            echo "=== 1. cmdq-bdg-mailbox.c MT6382 markers ==="
+            grep -nE "CMDQ_IRQ_MASK|fls\(|55000000|SPI_SPEED_HIGH|mt6382" "$BDG_MBOX" || true
+
+            echo "=== 2. ddp_disp_bdg.c GCE/BDG hooks ==="
+            grep -nE "disp_init_bdg_gce_obj|BDG_CLIENT_CFG0|bdg_dsi0_sof|bdg_dsi0_te|bdg_dsi0_done" "$BDG_DISP" || true
+
+            echo "=== 3. DTS gce_mbox_bdg & GCE events check ==="
+            grep -rnE "gce_mbox_bdg|gce-event-names|gce-events|BDG_CLIENT_CFG0" kernel/arch/arm64/boot/dts/mediatek/ || true
+          } | tee build_logs/prebuild_audit.log
 
       - name: Fix BPF_ARSH verifier bounds (netd.o ingress_stats_4_9_t)
         working-directory: kernel
@@ -390,3 +425,10 @@ jobs:
         with:
           name: selene-k3s-4.14.356-r${{ github.run_number }}
           path: selene-k3s-4.14.356-r${{ github.run_number }}.zip
+
+      - name: Upload MT6382 audit log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mt6382-audit-r${{ github.run_number }}
+          path: build_logs/prebuild_audit.log
