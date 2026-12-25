@@ -130,23 +130,28 @@ jobs:
             sed -i 's/#define FTS_AUTO_UPGRADE_EN[[:space:]]*1/#define FTS_AUTO_UPGRADE_EN 0/g' "$cfg"
           done
 
-      - name: Replace video/mt6768 and LCM 43_02_0b with stock selene-r-oss & strip unsupported Clang 11 flags
+      - name: Replace video/mt6768, video/common and LCM 43_02_0b with stock selene-r-oss & strip unsupported Clang 11 flags
         run: |
           git clone --depth=1 --filter=blob:none --sparse -b selene-r-oss \
             https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git oss_disp
           git -C oss_disp sparse-checkout set \
             drivers/misc/mediatek/video/mt6768 \
+            drivers/misc/mediatek/video/common \
             drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
           rm -rf kernel/drivers/misc/mediatek/video/mt6768 \
+                 kernel/drivers/misc/mediatek/video/common \
                  kernel/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
           cp -r oss_disp/drivers/misc/mediatek/video/mt6768 \
                 kernel/drivers/misc/mediatek/video/mt6768
+          cp -r oss_disp/drivers/misc/mediatek/video/common \
+                kernel/drivers/misc/mediatek/video/common
           cp -r oss_disp/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo \
                 kernel/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
-          find kernel/drivers/misc/mediatek/video/mt6768 -type f \( -name '*.c' -o -name '*.h' \) \
+          find kernel/drivers/misc/mediatek/video/mt6768 kernel/drivers/misc/mediatek/video/common -type f \( -name '*.c' -o -name '*.h' \) \
             -exec sed -i 's/\bcmdqBackupReadSlotext\b/cmdqBackupReadSlot/g' {} +
           echo 'int esd_flag;' >> kernel/drivers/misc/mediatek/video/mt6768/videox/disp_recovery.c
-          echo "Replaced video/mt6768 & 43_02_0b with stock selene-r-oss"
+          echo "Replaced video/mt6768, video/common & 43_02_0b with stock selene-r-oss"
+
 
           cd kernel
           CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
