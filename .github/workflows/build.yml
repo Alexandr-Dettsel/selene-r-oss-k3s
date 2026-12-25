@@ -145,11 +145,8 @@ jobs:
                 kernel/drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo
           find kernel/drivers/misc/mediatek/video/mt6768 -type f \( -name '*.c' -o -name '*.h' \) \
             -exec sed -i 's/\bcmdqBackupReadSlotext\b/cmdqBackupReadSlot/g' {} +
-          find kernel/drivers/misc/mediatek/video/mt6768 -type f \( -name '*.c' -o -name '*.h' \) \
-            -exec sed -i 's/\bcmdqBackupReadSlotext\b/cmdqBackupReadSlot/g' {} +
           echo 'int esd_flag;' >> kernel/drivers/misc/mediatek/video/mt6768/videox/disp_recovery.c
           echo "Replaced video/mt6768 & 43_02_0b with stock selene-r-oss"
-
 
           cd kernel
           CLANG_BIN="${{ github.workspace }}/clang/bin/clang" python3 - << 'PY'
@@ -361,8 +358,9 @@ jobs:
             drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.o
           make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
           grep -q ' tnum_arshift$' out/System.map || { echo "ERROR: tnum_arshift missing from vmlinux!"; exit 1; }
-          grep -q 'mt6382_nt36672c_fhd_vdo_init' out/System.map || { echo "ERROR: stock MT6382 init missing from vmlinux!"; exit 1; }
-          echo "VERIFIED: tnum_arshift + stock MT6382 bridge present in vmlinux"
+          grep -q ' disp_init_bdg_gce_obj$' out/System.map || { echo "ERROR: MT6382 bridge missing from vmlinux!"; exit 1; }
+          ! grep -q 'mtk_panel_compare' out/System.map || { echo "ERROR: lineage K19S-31 bdg still in vmlinux!"; exit 1; }
+          echo "VERIFIED: tnum_arshift + stock selene-r-oss display present in vmlinux"
           ccache -s
 
       - name: Save ccache (even on failure)
