@@ -514,6 +514,8 @@ jobs:
             drivers/misc/mediatek/video/mt6768/videox/primary_display.o \
             drivers/misc/mediatek/video/mt6768/videox/mtkfb.o \
             drivers/misc/mediatek/lcm/dsi_panel_k19a_43_02_0b_dsc_vdo/dsi_panel_k19a_43_02_0b_dsc_vdo.o
+          rm -f out/kernel/configs.o out/kernel/config_data.gz out/kernel/config_data.h
+          CCACHE_DISABLE=1 make "${MAKE_ARGS[@]}" kernel/configs.o
           make -j$(nproc) "${MAKE_ARGS[@]}" Image.gz
           grep -q ' tnum_arshift$' out/System.map || { echo "ERROR: tnum_arshift missing from vmlinux!"; exit 1; }
           grep -q ' disp_init_bdg_gce_obj$' out/System.map || { echo "ERROR: MT6382 bridge missing from vmlinux!"; exit 1; }
